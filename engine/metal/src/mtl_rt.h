@@ -170,6 +170,12 @@ public:
     // compile() that returns -1 (the compiler's message in *why) on a failure instead of ending the process
     int compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math, std::string* why);
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
+    // A pipeline with GFX10's 4 x 8-bit dot product, which this macOS driver's compiler never emits: the kernel (no function constants)
+    // spells it DOT(a, b, c) = (a & b) | c, one v_and_or_b32, and those instructions are rewritten in the compiled archive to
+    // v_dot4_i32_i8 (same operand fields, same length).  False, with the reason: not such a GPU, not the instructions expected, or the driver
+    // refused the archive.  `count`: how many DOTs the kernel has written out; any
+    // other number (or a multiple: unrolled) means the compiler made others of its own.  The caller must check the results of the pipeline before using it.
+    bool pipeline_dot(int lib, const std::string& fn, int count, Pipeline& out, std::string& why);
     void flush_archives();   // persist any updated MTLBinaryArchive caches to disk
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed (a discrete GPU: managed, see below)
@@ -314,7 +320,8 @@ public:
     // `spin_at` / `cut_at` are indexed by the cut's position WITHIN THE CALL by default, and one hy4-flash window is
     // five calls (an Engram block forces a flush), so index 0 would mix five different blocks.  Given the
     // window's cut count here, they are indexed by the cut's position within the WINDOW instead - which for
-    // hy4-flash decode is the ordinal, the cuts being emitted in ordinal order.  The caller must check what it
+    // hy4-flash decode is the ordinal, the cuts being emitted in ordinal order.  `count`: how many DOTs the kernel has written out; any
+    // other number (or a multiple: unrolled) means the compiler made others of its own.  The caller must check what it
     // assumed: `n_cut / positions` has to equal the period, or the two are not aligned and the profile is
     // meaningless.  0 = off (index within the call).
     void set_cut_period(int p) { cut_period_ = p > 0 && p <= kMaxCuts ? p : 0; }

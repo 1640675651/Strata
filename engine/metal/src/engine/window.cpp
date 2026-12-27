@@ -907,6 +907,11 @@ public:
     std::shared_ptr<BigPrompt> bp_;
     int big_rows();              // tokens a group, 0 = not on this Mac / model
     void big_init(int rows);
+    int big_slots() const;       // the fewest expert slots a prompt can use, 0: none wanted
+    bool big_dot_check(std::string& why);
+    bool big_q4_check(std::string& why);
+    void big_split(int l, int gi);
+    void big_check(int s);
     void big_turn(int s);
     bool big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std::string& err);
     void big_src(int g);
@@ -3663,7 +3668,10 @@ void Window::xs_open() {
     want = std::min(std::min(want, left), (double) cx_->max_buffer_length());
     int n = want > 0 ? (int) (want / (double) blob) : 0;
     n = std::min(n, G_NL * nexp_);
-    if (n < 32) { std::fprintf(stderr, "strata metal: no routed experts on the GPU (%.0f MiB free for them)\n", std::max(0.0, left) / 1048576.0); return; }
+    // (a long context may leave no room: the prompt still wants a few to hand its busiest experts over through, out of what is kept free)
+    const int few = big_slots();
+    if (n < few && std::getenv("STRATA_METAL_EXPERT_CACHE_MB") == nullptr && (double) cx_->vram_left() - (double) few * blob > 300.0 * 1048576.0) n = few;
+    else if (n < 32) { std::fprintf(stderr, "strata metal: no routed experts on the GPU (%.0f MiB free for them)\n", std::max(0.0, left) / 1048576.0); return; }
     XS_ = cx_->alloc_private((size_t) n * blob);
     if (XS_.handle == nullptr) { std::fprintf(stderr, "strata metal: no block of %.0f MiB for the experts on the GPU\n", (double) n * blob / 1048576.0); return; }
     const double t0 = now_ms();

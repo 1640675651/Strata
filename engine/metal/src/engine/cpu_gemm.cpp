@@ -101,16 +101,16 @@ void CpuGemm::begin(const Layer& L, int T, const float* x, const int32_t* ids, c
     int ne = 0;
     for (int i = 0; i < T * K_; ++i) ne = std::max(ne, ids[i] + 1);
     std::vector<int> cnt((size_t) ne + 1, 0);
-    for (int i = 0; i < T * K_; ++i) ++cnt[(size_t) ids[i]];
+    for (int i = 0; i < T * K_; ++i) if (ids[i] >= 0) ++cnt[(size_t) ids[i]];
     start_.assign(1, 0);
     exp_.clear();
     std::vector<int> at((size_t) ne, 0);
     for (int e = 0; e < ne; ++e) if (cnt[(size_t) e]) { at[(size_t) e] = start_.back(); exp_.push_back(e); start_.push_back(start_.back() + cnt[(size_t) e]); }
-    for (int i = 0; i < T * K_; ++i) ent_[(size_t) at[(size_t) ids[i]]++] = i;
+    for (int i = 0; i < T * K_; ++i) if (ids[i] >= 0) ent_[(size_t) at[(size_t) ids[i]]++] = i;
     // units of about the same work: reading an expert's weights costs about as much as 3 tokens; the large ones first
     const int ng = (int) exp_.size();
     const auto n = [this](int g) { return start_[(size_t) g + 1] - start_[(size_t) g]; };
-    const double lim = (3.0 * ng + T * K_) / (nth * 8);
+    const double lim = (3.0 * ng + start_.back()) / (nth * 8);
     un_.clear();
     for (int g = 0; g < ng; ++g) {
         const int cut = std::clamp((int) ((3 + n(g)) / lim + 0.99), 1, F_ / 32);

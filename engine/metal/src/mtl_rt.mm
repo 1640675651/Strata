@@ -920,6 +920,81 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     return p;
 }
 
+bool Context::pipeline_dot(int lib, const std::string& fn, int count, Pipeline& out, std::string& why) {
+    const auto no = [&](const std::string& w, NSError* e = nil) { why = w; if (e) why += std::string(": ") + [[e localizedDescription] UTF8String]; return false; };
+    // Navi 14 has the instruction (a Radeon Pro 5500M is what this was tested on); a GPU without it would hang on it
+    const char* env = std::getenv("STRATA_METAL_DP4A");
+    const std::string gpu = [[impl_->dev name] UTF8String];
+    if (env && std::string(env) == "0") return no("STRATA_METAL_DP4A=0");
+    if (!impl_->discrete || (gpu.find("5500") == std::string::npos && gpu.find("5300") == std::string::npos && !(env && std::string(env) == "1"))) return no("not known to have it: " + gpu);
+    @autoreleasepool {
+        NSError* err = nil;
+        id<MTLFunction> f = [impl_->libs[lib] newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]];
+        if (!f) return no("no function " + fn);
+        MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+        d.computeFunction = f;
+        const auto done = [&](id<MTLComputePipelineState> ps) {
+            out.handle = (__bridge_retained void*) ps;
+            out.max_threads = (int) ps.maxTotalThreadsPerThreadgroup;
+            out.simd_width = (int) ps.threadExecutionWidth;
+            out.static_tg_mem = (int) ps.staticThreadgroupMemoryLength;
+            out.name = fn;
+            return true;
+        };
+        // the rewritten code of an earlier start, beside the library's own archive (named after the source, the GPU and the macOS build)
+        NSURL* kept = nil;
+        if ((size_t) lib < impl_->archs.size() && !impl_->archs[lib].path.empty()) {
+            kept = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(impl_->archs[lib].path + "." + fn + ".dot").c_str()]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:kept.path]) {
+                MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+                ad.url = kept;
+                if (id<MTLBinaryArchive> k = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&err]) {
+                    d.binaryArchives = @[k];
+                    id<MTLComputePipelineState> ps = [impl_->dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
+                    if (ps && ps.threadExecutionWidth == 32) return done(ps);
+                    d.binaryArchives = nil;
+                }
+            }
+        }
+        id<MTLBinaryArchive> ar = [impl_->dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+        if (!ar || ![ar addComputePipelineFunctionsWithDescriptor:d error:&err]) return no("no archive", err);
+        NSURL* url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"strata-dot-%d-%s.bin", (int) getpid(), fn.c_str()]]];
+        if (![ar serializeToURL:url error:&err]) return no("archive not written", err);
+        NSMutableData* m = [NSMutableData dataWithContentsOfURL:url];
+        int n = 0, odd = 0;
+        uint8_t* w = (uint8_t*) m.mutableBytes;
+        for (size_t i = 0; i + 8 <= m.length; i += 4) {
+            uint32_t a, b;
+            std::memcpy(&a, w + i, 4);
+            std::memcpy(&b, w + i + 4, 4);
+            if ((a >> 16) != 0xd771u) continue;                    // VOP3A v_and_or_b32
+            if ((a & 0xff00u) || (b >> 27)) { ++odd; continue; }   // modifiers: not one of ours
+            a = 0xcc964000u | (a & 0xffu);                         // VOP3P v_dot4_i32_i8, op_sel_hi = 1,1,1
+            b |= 0x18000000u;
+            std::memcpy(w + i, &a, 4);
+            std::memcpy(w + i + 4, &b, 4);
+            ++n;
+            i += 4;
+        }
+        id<MTLComputePipelineState> ps = nil;
+        if (n > 0 && n % count == 0 && odd == 0 && [m writeToURL:url atomically:NO]) {
+            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+            ad.url = url;
+            id<MTLBinaryArchive> a2 = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&err];
+            if (a2) {
+                d.binaryArchives = @[a2];
+                ps = [impl_->dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
+            }
+        }
+        if (ps && kept) { [[NSFileManager defaultManager] removeItemAtURL:kept error:nil]; [[NSFileManager defaultManager] moveItemAtURL:url toURL:kept error:nil]; }
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        if (n == 0 || n % count != 0 || odd > 0) return no("the compiler's code is not as expected (" + std::to_string(n) + " / " + std::to_string(odd) + ")");
+        if (!ps) return no("the driver refused the changed archive", err);
+        if (ps.threadExecutionWidth != 32) return no("SIMD width " + std::to_string((int) ps.threadExecutionWidth));
+        return done(ps);
+    }
+}
+
 void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
     if (threads == 0 || (int64_t)threads <= (int64_t)p.max_threads) return;
     std::fprintf(stderr,

@@ -15,7 +15,8 @@ public:
     static bool supported(int gu_type, int d_type, int n_embd, int n_ff);
     void init(const kernels::cpu::NativeFmt& f, int topk, int max_tok);
     int max_tok() const { return M_; }
-    // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t]): begin() on one thread, then work(id) on each of nth threads
+    // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t]): begin() on one thread, then work(id) on each of nth threads.  ids < 0:
+    // left out
     void begin(const Layer& L, int T, const float* x, const int32_t* ids, const float* w, float* out, int nth);
     void work(int id);
 private:
