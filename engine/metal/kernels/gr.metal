@@ -159,6 +159,7 @@ static inline void grd_acc_p(device const uchar* w, int nin, int ks, int KS, ush
 }
 
 // FI: the inject rows' format (the Unsloth files: Q8_0 down, F32 inject); FI = F is the original kernel
+// (PF 2: repacked Q8_0 rows, units.metal q8p_add)
 template <int SG, int KS, int F, int FI, int PF = 0>
 kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
                     device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
@@ -176,6 +177,13 @@ kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uch
     const uint rb = uint(nin / fmt<F>::QK * fmt<F>::BB), rbi = uint(nin / fmt<FI>::QK * fmt<FI>::BB);
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+#ifdef STRATA_WIDE_LOADS
+    if (PF == 2) {
+        const bool dn = rr < int(a.hc_lr);
+        q8p_add<32, 2>(dn ? w_down + ulong(rr) * rb : w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks * (nin / 16 / KS),
+                       (ks + 1) * (nin / 16 / KS), lane, xn, nin, GR_NTOK, acc);
+    } else
+#endif
     if (PF) {
         if (rr < int(a.hc_lr)) grd_acc_p<F>(w_down + ulong(rr) * rb, nin, ks, KS, lane, xn, acc, notab);
         else grd_acc_p<FI>(w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks, KS, lane, xn, acc, notab);
@@ -220,6 +228,10 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     const int U = int(a.hc_lr) / UNIT;
     float acc[8];
     for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+#ifdef STRATA_WIDE_LOADS
+    if (PF == 2) q8p_add<4, 4>(w, int(a.hc_lr), 0, int(a.hc_lr) / 16, li, lo, int(a.hc_lr), GR_NTOK, acc);
+    else
+#endif
     if (PF) {
         // up to three units (U = 10 over 4 lanes) decoded before the first is combined; the per-token order is u = li, li + 4, li + 8
         constexpr int NU = GR_NU;
@@ -290,6 +302,10 @@ template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8
 template [[host_name("gr_downp_q8_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_Q8_0, 1>) gr_down_f<8, 8, T_Q8_0, T_Q8_0, 1>;
 template [[host_name("gr_downp_q8f_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_F32, 1>) gr_down_f<8, 8, T_Q8_0, T_F32, 1>;
 template [[host_name("gr_downp_bf16f_8_8")]] kernel decltype(gr_down_f<8, 8, T_BF16, T_F32, 1>) gr_down_f<8, 8, T_BF16, T_F32, 1>;
+#ifdef STRATA_WIDE_LOADS
+template [[host_name("gr_down_q8p_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_Q8_0, 2>) gr_down_f<8, 8, T_Q8_0, T_Q8_0, 2>;
+template [[host_name("gr_up_q8p")]] kernel decltype(gr_up_f<T_Q8_0, 2>) gr_up_f<T_Q8_0, 2>;
+#endif
 template [[host_name("gr_upp_q8")]] kernel decltype(gr_up_f<T_Q8_0, 1>) gr_up_f<T_Q8_0, 1>;
 #ifdef STRATA_KQP_METAL_ON
 // Wide-window (>8 tokens) HC read kernels for STRATA_KQP_METAL=1 parallel batching (ntok = 9..16).

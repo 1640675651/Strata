@@ -3,23 +3,31 @@
 
 struct MlArgs { int K, rows, cols, row_bytes, ldy; };   // y[c * ldy + r] = sum_k w[r][k] * x[c][k]
 
+// get: weights 4 j .. 4 j + 3 of the row's block b; scale: the block's; K: the row's length
 struct MlF32 {
-    enum { SIZE = 128 };
-    static float4 get(device const char* x, short j) { return float4(((device const packed_float4*) x)[j]); }
-    static float scale(device const char*) { return 1.0f; }
+    static float4 get(device const char* r, int b, short j, int) { return float4(((device const packed_float4*) (r + b * 128))[j]); }
+    static float scale(device const char*, int, int) { return 1.0f; }
     typedef float4 T;
+    enum { PACKED = 0 };
 };
 struct MlBf16 {
-    enum { SIZE = 64 };
-    static float4 get(device const char* x, short j) { return as_type<float4>(uint4(ushort4(((device const packed_ushort4*) x)[j])) << 16); }
-    static float scale(device const char*) { return 1.0f; }
+    static float4 get(device const char* r, int b, short j, int) { return as_type<float4>(uint4(ushort4(((device const packed_ushort4*) (r + b * 64))[j])) << 16); }
+    static float scale(device const char*, int, int) { return 1.0f; }
     typedef float4 T;
+    enum { PACKED = 0 };
 };
 struct MlQ8 {
-    enum { SIZE = 34 };
-    static half4 get(device const char* x, short j) { return half4(char4(((device const packed_char4*) (x + 2))[j])); }
-    static float scale(device const char* x) { return float(*(device const half*) x); }
+    static half4 get(device const char* r, int b, short j, int) { return half4(char4(((device const packed_char4*) (r + b * 34 + 2))[j])); }
+    static float scale(device const char* r, int b, int) { return float(*(device const half*) (r + b * 34)); }
     typedef half4 T;
+    enum { PACKED = 0 };
+};
+// Q8_0 rows repacked: K codes, then the K / 32 scales (units.metal q8p_add)
+struct MlQ8p {
+    static half4 get(device const char* r, int b, short j, int) { return half4(((device const char4*) (r + b * 32))[j]); }
+    static float scale(device const char* r, int b, int K) { return float(((device const half*) (r + K))[b]); }
+    typedef half4 T;
+    enum { PACKED = 1 };
 };
 
 // a threadgroup of 64: 64 rows by 64 columns; 32 weights of every row and 32 values of every column at a time go through threadgroup
@@ -38,9 +46,18 @@ kernel void ml(device const char* w0 [[buffer(0)]], device const float4* x0 [[bu
     const short tr = (t % 8) * 8, tc = (t / 8) * 8;
     float s[8][8];
     for (short c = 0; c < 8; ++c) for (short r = 0; r < 8; ++r) s[c][r] = 0.0f;
+    half4 sc[8];   // PACKED: the scales of 4 blocks a load
     for (int b = b0; b < b1; ++b) {
+        if (W::PACKED && (b == b0 || (b & 3) == 0))
+            for (short r = 0; r < 8; ++r) sc[r] = ((device const half4*) (w + max(min(int(tr + r), nrow - 1), 0) * a.row_bytes + a.K))[b / 4];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = t; i < nrow * 8; i += 64) lw[i] = W::get(w + (i / 8) * a.row_bytes + b * W::SIZE, i % 8);
+        if (W::PACKED) {   // 16 codes a load
+            for (int i = t; i < nrow * 2; i += 64) {
+                const uint4 v = ((device const uint4*) (w + (i / 2) * a.row_bytes))[b * 2 + i % 2];
+                for (short k = 0; k < 4; ++k) lw[i * 4 + k] = typename W::T(as_type<char4>(v[k]));
+            }
+        } else
+            for (int i = t; i < nrow * 8; i += 64) lw[i] = W::get(w + (i / 8) * a.row_bytes, b, i % 8, a.K);
         for (int i = t; i < 64 * 8; i += 64) lx[i] = x0[min(c0 + i / 8, a.cols - 1) * (a.K / 4) + b * 8 + i % 8];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float p[8][8];
@@ -55,7 +72,7 @@ kernel void ml(device const char* w0 [[buffer(0)]], device const float4* x0 [[bu
             }
         }
         for (short r = 0; r < 8; ++r) {
-            const float d = W::scale(w + max(min(int(tr + r), nrow - 1), 0) * a.row_bytes + b * W::SIZE);
+            const float d = W::PACKED ? float(sc[r][b & 3]) : W::scale(w + max(min(int(tr + r), nrow - 1), 0) * a.row_bytes, b, a.K);
             for (short c = 0; c < 8; ++c) s[c][r] = fma(p[c][r], d, s[c][r]);
         }
     }
@@ -75,6 +92,7 @@ typedef decltype(ml<MlF32>) ml_t;
 template [[host_name("ml_0")]] kernel ml_t ml<MlF32>;
 template [[host_name("ml_30")]] kernel ml_t ml<MlBf16>;
 template [[host_name("ml_8")]] kernel ml_t ml<MlQ8>;
+template [[host_name("ml_q8p")]] kernel ml_t ml<MlQ8p>;
 
 // n values, 256 a threadgroup: lo = silu(lo / hc)
 kernel void pb_silu(device float* lo [[buffer(0)]], constant uint2& a [[buffer(1)]], uint i [[thread_position_in_grid]]) {

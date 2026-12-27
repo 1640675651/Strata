@@ -1077,7 +1077,8 @@ Buffer Context::alloc_shared(size_t bytes) {
     r.bytes = bytes;
     return r;
 }
-Buffer Context::upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges) {
+Buffer Context::upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges,
+                              const std::function<void(uint8_t*, size_t, size_t)>& fill) {
     Buffer r;
     r.chunks = std::make_shared<std::vector<void*>>();
     r.starts = std::make_shared<std::vector<size_t>>();
@@ -1090,7 +1091,8 @@ Buffer Context::upload_ranges(const void* p, const std::vector<std::pair<size_t,
         if (!b || !st) { std::fprintf(stderr, "mtl: %zu bytes of VRAM for the weights failed\n", n); std::exit(4); }
         for (size_t o = 0; o < n; o += ST) @autoreleasepool {
             const size_t k = std::min(ST, n - o);
-            std::memcpy([st contents], (const uint8_t*) p + rg.first + o, k);
+            if (fill) fill((uint8_t*) [st contents], rg.first + o, k);
+            else std::memcpy([st contents], (const uint8_t*) p + rg.first + o, k);
             id<MTLCommandBuffer> cb = [impl_->q commandBuffer];
             id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
             [e copyFromBuffer:st sourceOffset:0 toBuffer:b destinationOffset:o size:k];

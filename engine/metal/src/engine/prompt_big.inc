@@ -173,7 +173,7 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         const uint32_t gx = (uint32_t) (a.rows + 63) / 64, gy = (uint32_t) (T + 63) / 64;
         uint32_t sl = 1;
         while (gx * gy * sl < 192 && a.K / (int) sl > 256 && (int) (2 * sl) * a.rows <= HC * N) sl *= 2;
-        D(PP("ml_" + std::to_string(ty)), what, {q != q8off_.end() ? A::B(Q8_, q->second) : A::B(W_, t.offset), A::B(x), A::B(sl > 1 ? part : y), A::V(a)},
+        D(PP(packed_.count(t.name) ? "ml_q8p" : "ml_" + std::to_string(ty)), what, {q != q8off_.end() ? A::B(Q8_, q->second) : A::B(W_, t.offset), A::B(x), A::B(sl > 1 ? part : y), A::V(a)},
           gx, gy, 64, sl);
         if (sl > 1) {
             const uint32_t sa[2] = {(uint32_t) (a.rows * T), sl};

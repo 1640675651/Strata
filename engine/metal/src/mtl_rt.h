@@ -6,6 +6,7 @@
 // prepended for the i-quant grids and block structs.
 #pragma once
 
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -197,7 +198,9 @@ public:
     void copy_commit(const Buffer& to, const std::vector<Copy>& v);
     void copy_wait();
     // [begin, end) byte ranges of host memory copied to VRAM (private storage), bound by their offsets from p; Buffer::ptr stays p
-    Buffer upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges);
+    // fill(dst, off, n): writes the bytes [off, off + n) of the host memory to dst in the form the kernels want them (default: as they are)
+    Buffer upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges,
+                         const std::function<void(uint8_t*, size_t, size_t)>& fill = {});
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)

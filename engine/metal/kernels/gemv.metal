@@ -268,6 +268,26 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
 #endif
 GEMV_TYPES
 
+#ifdef STRATA_WIDE_LOADS
+// gemv on repacked Q8_0 rows (units.metal q8p_add): a row a simdgroup, 4 rows a threadgroup
+template <int U>
+kernel void gemv_q8p(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]], device float* y [[buffer(3)]],
+                     constant GemvArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const int row = int(tg.x) * 4 + sg, K = int(a.n_in);
+    if (row >= int(a.n_out)) return;
+    float acc[GEMV_MAXT];
+    for (int t = 0; t < NTOK; ++t) acc[t] = 0.0f;
+    q8p_add<32, U>(W + ulong(row) * a.row_bytes, K, 0, K / 16, lane, xp, int(a.x_stride), NTOK, acc);
+    for (int t = 0; t < NTOK; ++t) {
+        const float v = lane_sum<32>(acc[t]);
+        if (lane == 0) y[t * int(a.y_stride) + row] = v;
+    }
+}
+template [[host_name("gemv_q8p_1")]] kernel decltype(gemv_q8p<1>) gemv_q8p<1>;
+template [[host_name("gemv_q8p_4")]] kernel decltype(gemv_q8p<4>) gemv_q8p<4>;
+#endif
+
 // The shared expert's gate and up in one dispatch: h[t][r] = silu(Wg[r] . x[t]) * (Wu[r] . x[t]), each with its own
 // format (and so its own prepared activation kind); h is written raw (its consumer reads raw activations).
 // KS = 1; tiles as gemv.  Buffers: Wg, xg (Wg's kind), Wu, xu (Wu's kind), s16, h, args (row_bytes = Wg's), rb_up.

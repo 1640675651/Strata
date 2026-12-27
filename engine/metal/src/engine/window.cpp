@@ -468,6 +468,12 @@ private:
             for (const auto& w : skip)
                 if (k.find(w) != std::string::npos) { d.indirect = nullptr; d.grid[0] = 0; break; }
         }
+        if (!packed_at_.empty())
+            for (const auto& x : d.args)
+                if ((x.buf == &W_ || x.buf == &Q8_) && packed_at_.count({x.buf, x.off}) && pkey_of_[d.p].find("q8p") == std::string::npos) {
+                    std::fprintf(stderr, "strata metal: %s cannot read repacked weights (STRATA_METAL_PACKED=0 turns them off)\n", pkey_of_[d.p].c_str());
+                    std::exit(2);
+                }
         mtl::require_fit(d, "engine dispatch (graph build)");   // a kernel Metal would skip silently: stop at the build, not at the first wrong answer
         ds.push_back(std::move(d));
     }
@@ -1068,6 +1074,13 @@ private:
     // threadgroup a row through the indirect grid
     void had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::string& pfx, const mtl::Buffer& h, const mtl::Buffer& meta);
     bool hc_q8_ = false;
+    // Q8_0 rows stored for a GPU with its own memory: a row's codes in one run, its scales behind them (pack_q8_row; kernels: units.metal
+    // q8p_add).  The names of the matrices kept so, in W_ and Q8_ (the host's mapping of the file is untouched); STRATA_METAL_PACKED=0: none
+    std::set<std::string> packed_;
+    std::set<std::pair<const mtl::Buffer*, size_t>> packed_at_;   // where they are: a kernel for the file's layout must not read them
+    static void pack_q8_row(const uint8_t* src, uint8_t* dst, size_t K) {
+        for (size_t b = 0; b < K / 32; ++b) { std::memcpy(dst + 32 * b, src + 34 * b + 2, 32); std::memcpy(dst + K + 2 * b, src + 34 * b, 2); }
+    }
     mtl::Buffer Q8_;
     std::map<std::string, size_t> q8off_;
     // MTP
@@ -1564,6 +1577,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         const char* e = std::getenv("STRATA_HC_Q8");
         hc_q8_ = !(e && std::string(e) == "0");
     }
+    if (const char* e = std::getenv("STRATA_METAL_PACKED"); cpu_moe_ && !kqp_metal_on_ && !metal_f16() && !(e && std::string(e) == "0")) {
+        bool hc = true;   // the HC kernels take down / inject / up as Q8_0 only: all of them or none
+        for (const auto& [nm, x] : f_.tensors)
+            if (nm.find("hc_") != std::string::npos && nm.find("_norm") == std::string::npos)
+                hc = hc && (x.type != ref::BF16 || hc_q8_) && x.type != ref::F32 && x.shape.size() == 2 && x.shape[0] % (nm.find("_up.") != std::string::npos ? 256 : 1024) == 0;
+        for (const auto& [nm, x] : f_.tensors) {
+            if (nm.find("_exps.") != std::string::npos || nm == "token_embd.weight" || nm == "per_layer_token_embd.weight" || x.shape.size() != 2) continue;
+            if (nm.find("hc_") != std::string::npos) { if (hc && nm.find("_norm") == std::string::npos) packed_.insert(nm); }
+            else if (x.type == ref::Q8_0 && x.shape[0] % 512 == 0) packed_.insert(nm);
+        }
+    }
     {
         const double tq = now_ms();
         size_t tot = 0;
@@ -1603,7 +1627,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                     // (tools/iq_pack.py --compat-bf16), so the Q8_0 copy below is made from the same numbers
                     if (x.type != ref::BF16)
                         for (uint64_t i = 0; i < ne; ++i) tmp[i] = ref::bf16_to_f32(ref::f32_to_bf16(tmp[i]));
-                    ref::quantize_q8_0(tmp.data(), ne, Q8_.as<uint8_t>() + q8off_[names[i]]);
+                    uint8_t* q = Q8_.as<uint8_t>() + q8off_.at(names[i]);
+                    ref::quantize_q8_0(tmp.data(), ne, q);
+                    if (packed_.count(names[i])) {
+                        const size_t K = x.shape[0], rb = K / 32 * 34;
+                        std::vector<uint8_t> row(rb);
+                        for (size_t r = 0; r < ne / K; ++r) { std::memcpy(row.data(), q + r * rb, rb); pack_q8_row(row.data(), q + r * rb, K); }
+                    }
                 }
             });
         for (auto& x : th) x.join();
@@ -1714,7 +1744,61 @@ bool Window::upload_dense(std::string& err) {
         else rg.push_back({b0, e0});
     }
     if (rg.empty()) { err = "metal window: no dense weights"; return false; }
-    W_ = cx_->upload_ranges(f_.map, rg);
+    std::vector<const gguf::Tensor*> pk;   // the repacked ones, by offset
+    size_t pb = 0;
+    for (const auto& nm : packed_) {
+        if (const auto q = q8off_.find(nm); q != q8off_.end()) { packed_at_.insert({&Q8_, q->second}); continue; }
+        pk.push_back(&T(nm));
+        pb += pk.back()->bytes;
+        packed_at_.insert({&W_, (size_t) pk.back()->offset});
+    }
+    std::sort(pk.begin(), pk.end(), [](const gguf::Tensor* a, const gguf::Tensor* b) { return a->offset < b->offset; });
+    const uint8_t* map = (const uint8_t*) f_.map;
+    const bool check = std::getenv("STRATA_METAL_PACKED_CHECK") != nullptr;
+    std::map<const gguf::Tensor*, std::vector<uint8_t>> sent;
+    W_ = cx_->upload_ranges(f_.map, rg, [&](uint8_t* dst, size_t off, size_t n) {
+        const size_t nt = std::max<size_t>(1, std::min<size_t>(8, std::thread::hardware_concurrency() / 2)), step = (n + nt - 1) / nt;
+        auto part = [&](size_t a, size_t e) {   // the bytes [a, e) of the file's range
+            std::memcpy(dst + (a - off), map + a, e - a);
+            std::vector<uint8_t> row;
+            for (const gguf::Tensor* t : pk) {
+                const size_t t0 = t->offset, t1 = t0 + t->bytes, K = t->shape[0], rb = K / 32 * 34;
+                if (t1 <= a || t0 >= e) continue;
+                row.resize(rb);
+                for (size_t r = (std::max(a, t0) - t0) / rb; t0 + r * rb < std::min(e, t1); ++r) {
+                    const size_t r0 = t0 + r * rb, lo = std::max(a, r0), hi = std::min(e, r0 + rb);
+                    pack_q8_row(map + r0, row.data(), K);
+                    std::memcpy(dst + (lo - off), row.data() + (lo - r0), hi - lo);
+                }
+            }
+        };
+        std::vector<std::thread> th;
+        for (size_t a = off; a < off + n; a += step) th.emplace_back(part, a, std::min(a + step, off + n));
+        for (auto& x : th) x.join();
+        if (!check) return;
+        for (const gguf::Tensor* t : pk) {   // what went to the GPU, collected per matrix
+            const size_t lo = std::max<size_t>(off, t->offset), hi = std::min<size_t>(off + n, t->offset + t->bytes);
+            if (lo >= hi) continue;
+            auto& v = sent[t];
+            v.resize(t->bytes);
+            std::memcpy(v.data() + (lo - t->offset), dst + (lo - off), hi - lo);
+        }
+    });
+    if (check) {
+        size_t bad = 0;
+        for (const gguf::Tensor* t : pk) {
+            const std::vector<uint8_t>& v = sent[t];
+            const size_t K = t->shape[0], rb = K / 32 * 34;
+            for (size_t b = 0; b < t->bytes / 34; ++b) {
+                const uint8_t *row = v.data() + b * 34 / rb * rb, *f = map + t->offset + b * 34;
+                const size_t i = b % (K / 32);
+                bad += v.size() != t->bytes || std::memcmp(row + 32 * i, f + 2, 32) != 0 || std::memcmp(row + K + 2 * i, f, 2) != 0;
+            }
+        }
+        std::fprintf(stderr, "strata metal: STRATA_METAL_PACKED_CHECK: %zu matrices, %zu wrong blocks\n", pk.size(), bad);
+        if (bad) std::exit(2);
+    }
+    if (!packed_.empty()) std::fprintf(stderr, "strata metal: %zu matrices repacked for the GPU's memory (STRATA_METAL_PACKED=0: as in the file)\n", packed_.size());
     return true;
 }
 
@@ -2121,6 +2205,16 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
         push(ds, d);
         return;
     }
+    if (!wb && packed_.count(t.name)) {
+        const std::string fn = n_in % 2048 == 0 ? "gemv_q8p_4" : "gemv_q8p_1";
+        d.p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
+        d.args = {mtl::Arg::B(W_, t.offset), mtl::Arg::B(x.b, x.plane_bytes() * xkind(ty)), mtl::Arg::B(x.b, x.plane_bytes() * 4),
+                  mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
+        d.grid[0] = (uint32_t) (n_out + 3) / 4;
+        d.tg[0] = 128;
+        push(ds, d);
+        return;
+    }
     d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset),
               f16 ? mtl::Arg::B(x.b, x.x16_bytes() + (size_t) k16 * 2 * MAXT * n_in) : mtl::Arg::B(x.b, x.plane_bytes() * xkind(ty)),
               mtl::Arg::B(x.b, x.plane_bytes() * 4), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
@@ -2262,7 +2356,7 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
         d2.grid[0] = (LR + HC + rs - 1) / rs;
         d2.tg[0] = gsg * 32;
     } else {
-        const char* dn = use_grd_sg ? "gr_down_sg_q8"
+        const char* dn = packed_.count(tdn.name) ? "gr_down_q8p_8_8" : use_grd_sg ? "gr_down_sg_q8"
                                     : (wide ? (q8 ? (injf ? "gr_downw_q8f_8_8" : "gr_downw_q8_8_8") : (injf ? "gr_downw_bf16f_8_8" : "gr_downw_8_8"))
                                             : (q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
                                                   : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8")));
@@ -2276,7 +2370,7 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     push(ds, d2);
     mtl::Dispatch d3;
     const bool use_up16 = !wide && !use_gru_fq8 && !use_gru_mma && f16_enc_ && q8u && !hc16_off;
-    const char* up = use_gru_fq8 ? "gr_up_fq8" : (use_gru_mma ? "gr_up_mma_q8" : (use_gru_sg ? "gr_up_sg_q8" : (wide ? (q8u ? "gr_upw_q8" : "gr_upw") : (use_up16 ? "gr_up16_q8" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up")))));
+    const char* up = packed_.count(tup.name) ? "gr_up_q8p" : use_gru_fq8 ? "gr_up_fq8" : (use_gru_mma ? "gr_up_mma_q8" : (use_gru_sg ? "gr_up_sg_q8" : (wide ? (q8u ? "gr_upw_q8" : "gr_upw") : (use_up16 ? "gr_up16_q8" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up")))));
     mtl::Constants upc = x16c(mtl::Constants().i(1, ntok));
     std::string upk = x16k(std::string(up) + "#" + std::to_string(ntok));
     if (use_up16 && raw_x16_only_) { upc.b(26, true); upk += "#r"; }

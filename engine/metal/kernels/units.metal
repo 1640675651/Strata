@@ -652,3 +652,31 @@ template <> struct X16<T_NVFP4> {
     }
 };
 #endif   // STRATA_METAL_F16
+
+#ifdef STRATA_WIDE_LOADS
+// Q8_0 rows repacked for a GPU with its own memory (AMD; window.cpp pack_q8_rows): the row's K codes in one run, its K / 32 half scales
+// behind them, 34 bytes per 32 weights as before.  A lane adds up every LPR-th run of 16 codes of [k0, k1) (runs, not weights); U runs are
+// loaded before any is used, so their memory latencies overlap.  (k1 - k0) must be a multiple of LPR * U.  The sums run in the same order
+// for any number of tokens nt.
+template <int LPR, int U>
+static inline void q8p_add(device const uchar* row, int K, int k0, int k1, int li, device const float* xp, int x_stride, int nt,
+                           thread float* acc) {
+    device const uint4* w = (device const uint4*) row;
+    device const half* d = (device const half*) (row + K);
+    for (int k = k0 + li; k < k1; k += LPR * U) {
+        uint4 v[U];
+        float sc[U];
+        for (int i = 0; i < U; ++i) { v[i] = w[k + LPR * i]; sc[i] = float(d[(k + LPR * i) / 2]); }
+        for (int t = 0; t < nt; ++t) {
+            device const float4* x = (device const float4*) (xp + t * x_stride);
+            float4 xx[U][4];
+            for (int i = 0; i < U; ++i) for (int c = 0; c < 4; ++c) xx[i][c] = x[(k + LPR * i) * 4 + c];
+            for (int i = 0; i < U; ++i) {
+                float4 r = 0.0f;
+                for (int c = 0; c < 4; ++c) r = fma(float4(as_type<char4>(v[i][c])), xx[i][c], r);
+                acc[t] += sc[i] * (r.x + r.y + r.z + r.w);
+            }
+        }
+    }
+}
+#endif
