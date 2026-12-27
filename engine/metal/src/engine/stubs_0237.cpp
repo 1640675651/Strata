@@ -41,6 +41,7 @@ void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }
 
+#if !defined(__x86_64__)   // (an Intel Mac links the real x86 rows)
 namespace cpu {
 
 bool iq256x_supported(int) noexcept { return false; }
@@ -48,4 +49,5 @@ void iq256x_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*
 void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 
 }  // namespace cpu
+#endif
 }  // namespace strata::kernels

@@ -116,10 +116,19 @@ Runtime& rt() {
     static Runtime* r = [] {
         auto* x = new Runtime;
         x->dev = MTL::CreateSystemDefaultDevice();
+#if defined(__x86_64__)   // an Intel Mac: the discrete GPU, as mtl_rt.mm's Context picks it
+        if (NS::Array* a = MTL::CopyAllDevices())
+            for (NS::UInteger i = 0; i < a->count(); ++i) {
+                auto* d = a->object<MTL::Device>(i);
+                if (x->dev == nullptr || (!d->lowPower() && x->dev->lowPower())) x->dev = d->retain();
+            }
+#endif
         NS::Error* e = nullptr;
-        MTL::ResidencySetDescriptor* d = MTL::ResidencySetDescriptor::alloc()->init();
-        x->rs = x->dev->newResidencySet(d, &e);
-        d->release();
+        if (__builtin_available(macOS 15.0, *)) {   // (an older macOS has no residency sets: rs stays null)
+            MTL::ResidencySetDescriptor* d = MTL::ResidencySetDescriptor::alloc()->init();
+            x->rs = x->dev->newResidencySet(d, &e);
+            d->release();
+        }
         return x;
     }();
     return *r;
@@ -142,7 +151,7 @@ StreamImpl* make_stream() {
     { std::lock_guard<std::mutex> lk(g_all_streams_mu); g_all_streams.push_back(s); }
 #endif
     s->q = rt().dev->newCommandQueue();
-    s->q->addResidencySet(rt().rs);
+    if (rt().rs) s->q->addResidencySet(rt().rs);
     s->tl = rt().dev->newSharedEvent();
     s->tl->setSignaledValue(0);
     return s;
@@ -268,6 +277,9 @@ void check_purged(const Alloc* a, const char* what) {
     }
 }
 
+void (*g_host_reads)(const void*, size_t) = nullptr;
+void (*g_host_wrote)(const void*, size_t) = nullptr;
+
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
 #if defined(STRATA_DS4_RUNTIME)
     std::lock_guard<std::recursive_mutex> lk(g_stream_mu);
@@ -297,7 +309,9 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     wait_value(s->tl, s->submitted);
     uint8_t* d = ad ? ad->cpu + od : (uint8_t*) dst;
     const uint8_t* sp = as ? as->cpu + os : (const uint8_t*) src;
+    if (!as && g_host_reads) g_host_reads(sp, n);   // a window buffer on a discrete GPU: its VRAM copy first (nothing elsewhere)
     std::memcpy(d, sp, n);
+    if (!ad && g_host_wrote) g_host_wrote(d, n);
     return kSuccess;
 }
 
@@ -383,8 +397,8 @@ Error new_alloc(void** p, size_t bytes, bool host) {
         std::lock_guard<std::mutex> lk(r.mu);
         r.by_gpu[a.gpu] = a;
         r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
-        r.rs->addAllocation(b);
-        r.rs->commit();
+        if (r.rs) r.rs->addAllocation(b);
+        if (r.rs) r.rs->commit();
     }
     *p = host ? (void*) a.cpu : (void*) (uintptr_t) a.gpu;
     return kSuccess;
@@ -405,8 +419,8 @@ Error free_alloc(void* p) {
     const uint64_t g = a->gpu;
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
-    r.rs->removeAllocation(b);
-    r.rs->commit();
+    if (r.rs) r.rs->removeAllocation(b);
+    if (r.rs) r.rs->commit();
     b->release();
     return kSuccess;
 }
@@ -447,12 +461,12 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     uint64_t n = 0;
     for (auto& [gpu, a] : r.by_gpu) {
         if (a.host || a.purged || a.bytes < min_bytes) continue;
-        r.rs->removeAllocation(a.buf);
+        if (r.rs) r.rs->removeAllocation(a.buf);
         a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
         a.purged = true;
         n += a.bytes;
     }
-    r.rs->commit();
+    if (r.rs) r.rs->commit();
     return n;
 }
 
@@ -503,7 +517,7 @@ Error get_device_properties(DeviceProp* p, int dev) {
     *p = DeviceProp{};
     MTL::Device* d = rt().dev;
     std::snprintf(p->name, sizeof p->name, "%s", d->name()->utf8String());
-    std::snprintf(p->gcnArchName, sizeof p->gcnArchName, "%s", d->supportsFamily(MTL::GPUFamilyApple10) ? "apple10" : "apple9-or-older");
+    std::snprintf(p->gcnArchName, sizeof p->gcnArchName, "%s", d->supportsFamily((MTL::GPUFamily) 1010) ? "apple10" : "apple9-or-older");
     p->warpSize = 32;   // the SIMD-group width of every Apple GPU
     p->totalGlobalMem = (size_t) d->recommendedMaxWorkingSetSize();
     return kSuccess;
@@ -534,8 +548,8 @@ Error host_register(void* p, size_t bytes, unsigned) {
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
     r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
-    r.rs->addAllocation(b);
-    r.rs->commit();
+    if (r.rs) r.rs->addAllocation(b);
+    if (r.rs) r.rs->commit();
     return kSuccess;
 }
 Error host_unregister(void* p) { return free_alloc(p); }
@@ -594,6 +608,10 @@ Error memset_async(void* p, int value, size_t bytes, Stream st) {
     return encode_fill(s, p, value, bytes);
 }
 
+void set_host_copy_hooks(void (*reads)(const void*, size_t), void (*wrote)(const void*, size_t)) {
+    g_host_reads = reads;
+    g_host_wrote = wrote;
+}
 Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
 #if defined(STRATA_DS4_RUNTIME)
     both_queues_barrier();

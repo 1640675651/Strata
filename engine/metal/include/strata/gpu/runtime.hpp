@@ -92,6 +92,9 @@ Error host_unregister(void* p);
 Error memset_device(void* p, int value, size_t bytes);
 Error memset_async(void* p, int value, size_t bytes, Stream s = nullptr);
 
+// Metal on a discrete GPU: called around a copy whose source / destination is not an allocation of this runtime (the decode window's
+// managed buffers: their VRAM copy is brought to RAM before a read, and told of a write).  nullptr: nothing.
+void set_host_copy_hooks(void (*reads)(const void*, size_t), void (*wrote)(const void*, size_t));
 Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind k);
 Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind k, Stream s = nullptr);
 Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind k,

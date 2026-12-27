@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #include "mtl_rt.h"
+#include <map>
 #include "resource_path.h"
 
 #include <dlfcn.h>
@@ -14,7 +15,7 @@
 #include <chrono>
 #if defined(STRATA_DS4_RUNTIME)
 #include <execinfo.h>
-#include <algorithm>
+#include <map>
 #include <deque>
 #include <mach/mach_time.h>
 #include <map>
@@ -29,6 +30,12 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+#define STRATA_SDK15 1
+#else
+#define STRATA_SDK15 0   // an older SDK: no MTLResidencySet, no MTLMathMode
+#endif
 
 namespace mtl {
 
@@ -95,31 +102,68 @@ struct Context::Impl {
     NSMutableArray<id<MTLBuffer>>* arena = [NSMutableArray new];
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
     bool residency_dirty = false;
+    bool discrete = false;
+    id<MTLCommandQueue> cq = nil;            // alloc_private's copies
+    id<MTLBuffer> cst = nil;
+    id<MTLCommandBuffer> ccb = nil;
+    std::vector<Context::Span> end_sync, end_live;   // asked for the next graph; in the graph that runs now
+    id<MTLBuffer> back = nil;                         // RAM the ranges come back through
+    // the ranges copied to `back` by the GPU (a blit pass at the end of cb); land() puts them in the buffers' host copies
+    void encode_back(id<MTLCommandBuffer> cb, const std::vector<Context::Span>& v) { encode_back(cb, v, back); }
+    void land(const std::vector<Context::Span>& v) { land(v, back); }
+    std::mutex pull_mu;
+    id<MTLBuffer> pull_buf = nil;   // pull()'s own: it may run on another thread than the windows
+    void encode_back(id<MTLCommandBuffer> cb, const std::vector<Context::Span>& v, __strong id<MTLBuffer>& back) {
+        if (v.empty()) return;
+        size_t tot = 0;
+        for (const auto& x : v) tot += (x.bytes + 255) / 256 * 256;
+        if (back == nil || [back length] < tot) back = [dev newBufferWithLength:tot + (tot >> 1) options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        size_t o = 0;
+        for (const auto& x : v) {
+            if (x.bytes > 0)
+                [e copyFromBuffer:(__bridge id<MTLBuffer>) x.b->handle sourceOffset:x.b->bias + x.off toBuffer:back destinationOffset:o size:x.bytes];
+            o += (x.bytes + 255) / 256 * 256;
+        }
+        [e endEncoding];
+    }
+    void land(const std::vector<Context::Span>& v, id<MTLBuffer> back) {
+        size_t o = 0;
+        for (const auto& x : v) {
+            std::memcpy((uint8_t*) x.b->ptr + x.off, (const uint8_t*) [back contents] + o, x.bytes);
+            o += (x.bytes + 255) / 256 * 256;
+        }
+    }
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
     void touch() { last_commit.store(up_s(), std::memory_order_relaxed); }
     void track(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
         [all addObject:b];
+#if STRATA_SDK15
         if (@available(macOS 15.0, *)) {
             if (residency_set != nil) {
                 [(id<MTLResidencySet>)residency_set addAllocation:b];
                 residency_dirty = true;
             }
         }
+#endif
     }
     void untrack(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
         [all removeObjectIdenticalTo:b];
+#if STRATA_SDK15
         if (@available(macOS 15.0, *)) {
             if (residency_set != nil) {
                 [(id<MTLResidencySet>)residency_set removeAllocation:b];
                 residency_dirty = true;
             }
         }
+#endif
     }
     void commit_residency_if_dirty() {
+#if STRATA_SDK15
         if (@available(macOS 15.0, *)) {
             if (residency_set == nil) return;
             std::lock_guard<std::mutex> lk(all_mu);
@@ -128,6 +172,7 @@ struct Context::Impl {
                 residency_dirty = false;
             }
         }
+#endif
     }
     static bool under_pressure() {
         int lvl = 0;
@@ -410,6 +455,12 @@ extern "C" void ds4_busy_end() {
 
 Context::Context() : impl_(new Impl) {
     impl_->dev = MTLCreateSystemDefaultDevice();
+#if !defined(STRATA_DS4_RUNTIME) && defined(__x86_64__)
+    // an Intel Mac: the default device is nil in a program without CoreGraphics, or the integrated GPU: take the discrete one
+    for (id<MTLDevice> d in MTLCopyAllDevices())
+        if (impl_->dev == nil || (![d isLowPower] && [impl_->dev isLowPower])) impl_->dev = d;
+    impl_->discrete = impl_->dev != nil && ![impl_->dev hasUnifiedMemory];
+#endif
 #if defined(STRATA_DS4_RUNTIME)
     if (std::getenv("DS4_TIMELINE") && !g_tl.reg) {
         g_tl.on = true;
@@ -448,7 +499,9 @@ bool Context::has_family_apple(int n) const {
     return [impl_->dev supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + (n - 1))];
 }
 bool Context::supports_metal4() const {
+#if STRATA_SDK15
     if (@available(macOS 26.0, *)) return [impl_->dev supportsFamily:MTLGPUFamilyMetal4];
+#endif
     return false;
 }
 int Context::gpu_core_count() const {
@@ -491,6 +544,7 @@ uint64_t Context::physical_memory_bytes() const {
     return [NSProcessInfo processInfo].physicalMemory;
 }
 void Context::enable_residency_set() {
+#if STRATA_SDK15
     if (@available(macOS 15.0, *)) {
         std::lock_guard<std::mutex> lk(impl_->all_mu);
         if (impl_->residency_set != nil) return;
@@ -506,6 +560,7 @@ void Context::enable_residency_set() {
         impl_->residency_set = rs;
         impl_->residency_dirty = false;
     }
+#endif
 }
 Buffer Context::alloc_untracked(size_t bytes) {
     Buffer r;
@@ -563,7 +618,8 @@ int Context::compile(const std::vector<std::string>& files, const std::string& p
 
 // The same, and a failure is returned (-1, the compiler's message in *why) instead of ending the process: for a library that has a fallback.
 int Context::compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math, std::string* why) {
-    std::string src = prelude + "\n#include <metal_stdlib>\nusing namespace metal;\n";
+    static const bool wide = !(std::getenv("STRATA_METAL_WIDE_LOADS") && std::string(std::getenv("STRATA_METAL_WIDE_LOADS")) == "0");
+    std::string src = prelude + (impl_->discrete && wide ? "\n#define STRATA_WIDE_LOADS 1" : "") + "\n#include <metal_stdlib>\nusing namespace metal;\n";
 #if defined(STRATA_DS4_RUNTIME)
     if (!ggml_common_path.empty() && prelude.find("NO_QUANT_COMMON") == std::string::npos) {
 #else
@@ -611,11 +667,15 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         }
         fast_math = false;
     }
+#if STRATA_SDK15
     if (@available(macOS 15.0, *)) {
         o.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
     } else {
         o.fastMathEnabled = fast_math;
     }
+#else
+    o.fastMathEnabled = fast_math;
+#endif
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
     if (!lib) {
@@ -638,7 +698,7 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
             char osv[64] = {};
             size_t osl = sizeof(osv) - 1;
             (void) sysctlbyname("kern.osversion", osv, &osl, nullptr, 0);
-            std::string key = std::string([[impl_->dev name] UTF8String]) + "|" + osv + "|" + (fast_math ? "fast|" : "safe|");
+            std::string key = std::string([[impl_->dev name] UTF8String]) + "|" + osv + "|" + (fast_math ? "fast|" : "safe|") + (impl_->discrete ? "noicb|" : "");
             uint64_t h = 14695981039346656037ull;
             for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
             for (unsigned char c : src) { h ^= c; h *= 1099511628211ull; }
@@ -798,7 +858,8 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     }
     MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f;
-    d.supportIndirectCommandBuffers = YES;
+    // (only run_icb, a test, needs it; on a Radeon Pro 5500M it makes a kernel up to 5.5 times slower: prompt_ml.metal's 10.0 -> 54.9 ms)
+    d.supportIndirectCommandBuffers = impl_->discrete ? NO : YES;
     id<MTLComputePipelineState> ps = nil;
     if ((size_t) lib < impl_->archs.size() && impl_->archs[lib].arch != nil) {
         d.binaryArchives = @[impl_->archs[lib].arch];
@@ -837,6 +898,10 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
         if (lim > 0 && lim < p.max_threads) p.max_threads = lim;
     }
     p.simd_width = (int)ps.threadExecutionWidth;
+    if (impl_->discrete && p.simd_width != 32) {   // the kernels index lanes 0..31
+        std::fprintf(stderr, "mtl: pipeline %s runs with SIMD width %d on this GPU; the engine's kernels need 32\n", fn.c_str(), p.simd_width);
+        std::exit(3);
+    }
     p.static_tg_mem = (int)ps.staticThreadgroupMemoryLength;
     p.name = fn;
     if (!c.vals.empty()) {
@@ -865,18 +930,44 @@ void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
     std::exit(6);
 }
 
+// a discrete GPU's managed buffers by their host address (host_reads / host_wrote)
+struct ManagedRef { Context* cx = nullptr; void* handle = nullptr; size_t bytes = 0; };
+static std::map<uintptr_t, ManagedRef>& managed_map() { static auto* m = new std::map<uintptr_t, ManagedRef>; return *m; }
+static std::mutex& managed_mu() { static auto* m = new std::mutex; return *m; }
+static bool managed_find(const void* p, size_t n, ManagedRef& out, size_t& off, size_t& k) {
+    if (n == 0) return false;
+    std::lock_guard<std::mutex> lk(managed_mu());
+    auto& mp = managed_map();
+    auto it = mp.upper_bound((uintptr_t) p);
+    if (it == mp.begin()) return false;
+    --it;
+    off = (uintptr_t) p - it->first;
+    if (off >= it->second.bytes) return false;
+    out = it->second;
+    k = std::min(n, it->second.bytes - off);
+    return true;
+}
+
 Buffer Context::alloc(size_t bytes) {
     // Metal returns the new buffer with one more reference parked in the calling thread's autorelease pool.  The engine's host
     // threads have no pool (only Context::run opens one), so without the pool below that reference is never given back: every
     // buffer made here would live for the rest of the process, free() or not.
     Buffer r;
     @autoreleasepool {
-        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        // STRATA_METAL_SHARED_ALLOC=1: RAM the GPU reads over PCIe - slow, but a test that reads Buffer::ptr directly works on a discrete GPU
+        static const bool shared = std::getenv("STRATA_METAL_SHARED_ALLOC") && std::string(std::getenv("STRATA_METAL_SHARED_ALLOC")) == "1";
+        const bool managed = impl_->discrete && !shared;
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:managed ? MTLResourceStorageModeManaged : MTLResourceStorageModeShared];
         if (!b) {
             std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
             std::exit(4);
         }
         std::memset([b contents], 0, bytes);
+        if (managed) {
+            [b didModifyRange:NSMakeRange(0, bytes)];
+            std::lock_guard<std::mutex> lk(managed_mu());
+            managed_map()[(uintptr_t) [b contents]] = {this, (__bridge void*) b, bytes};
+        }
 #if !defined(STRATA_DS4_RUNTIME)
         impl_->track(b);
 #endif
@@ -885,6 +976,137 @@ Buffer Context::alloc(size_t bytes) {
     }
     allocated_ += bytes;
     r.bytes = bytes;
+    return r;
+}
+
+void Context::host_reads(const void* p, size_t n) {
+    size_t off = 0, k = 0;
+    ManagedRef m;
+    while (managed_find(p, n, m, off, k)) {
+        Buffer b;
+        b.handle = m.handle; b.ptr = (uint8_t*) p - off; b.bytes = m.bytes;
+        m.cx->pull({{&b, off, k}});
+        p = (const uint8_t*) p + k;
+        n -= k;
+    }
+}
+void Context::host_wrote(const void* p, size_t n) {
+    size_t off = 0, k = 0;
+    ManagedRef m;
+    while (managed_find(p, n, m, off, k)) {
+        [(__bridge id<MTLBuffer>) m.handle didModifyRange:NSMakeRange(off, k)];
+        p = (const uint8_t*) p + k;
+        n -= k;
+    }
+}
+bool Context::discrete() const { return impl_->discrete; }
+void Context::wrote(const Buffer& b, size_t off, size_t bytes) {
+    if (!impl_->discrete || b.handle == nullptr || b.chunks) return;
+    id<MTLBuffer> x = B(b);
+    if ([x storageMode] != MTLStorageModeManaged) return;
+    const size_t o = off + b.bias, n = std::min(bytes, b.bytes > off ? b.bytes - off : 0);
+    if (n > 0) [x didModifyRange:NSMakeRange(o, n)];
+}
+void Context::pull(const std::vector<Span>& v) {
+    if (!impl_->discrete || v.empty()) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl_->q commandBuffer];
+        std::lock_guard<std::mutex> lk(impl_->pull_mu);
+        impl_->encode_back(cb, v, impl_->pull_buf);
+        [cb commit];
+        [cb waitUntilCompleted];
+        impl_->land(v, impl_->pull_buf);
+    }
+}
+void Context::end_sync(std::vector<Span> v) {
+    if (impl_->discrete) impl_->end_sync = std::move(v);
+}
+Buffer Context::alloc_private(size_t bytes) {
+    Buffer r;
+    @autoreleasepool {
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!b) return r;
+        impl_->track(b);
+        r.handle = (__bridge_retained void*) b;
+    }
+    allocated_ += bytes;
+    r.bytes = bytes;
+    return r;
+}
+uint64_t Context::vram_left() const {
+    const uint64_t all = [impl_->dev recommendedMaxWorkingSetSize], used = [impl_->dev currentAllocatedSize];
+    return all > used ? all - used : 0;
+}
+uint8_t* Context::copy_staging(size_t bytes) {
+    if (impl_->cst == nil || [impl_->cst length] < bytes) {
+        impl_->cst = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (impl_->cst == nil) { std::fprintf(stderr, "mtl: %zu bytes for the copies to VRAM failed\n", bytes); std::exit(4); }
+    }
+    return (uint8_t*) [impl_->cst contents];
+}
+void Context::copy_commit(const Buffer& to, const std::vector<Copy>& v) {
+    if (v.empty()) return;
+    @autoreleasepool {
+        if (impl_->cq == nil) impl_->cq = [impl_->dev newCommandQueue];
+        impl_->ccb = [impl_->cq commandBuffer];
+        id<MTLBlitCommandEncoder> e = [impl_->ccb blitCommandEncoder];
+        for (const Copy& c : v) [e copyFromBuffer:impl_->cst sourceOffset:c.src toBuffer:B(to) destinationOffset:c.dst size:c.bytes];
+        [e endEncoding];
+        [impl_->ccb commit];
+    }
+}
+void Context::copy_wait() {
+    if (impl_->ccb == nil) return;
+    [impl_->ccb waitUntilCompleted];
+    if (impl_->ccb.status != MTLCommandBufferStatusCompleted) { std::fprintf(stderr, "mtl: a copy to VRAM failed: %s\n", [[impl_->ccb.error localizedDescription] UTF8String]); std::exit(5); }
+    impl_->ccb = nil;
+}
+Buffer Context::alloc_shared(size_t bytes) {
+    Buffer r;
+    @autoreleasepool {
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b) { std::fprintf(stderr, "mtl: alloc_shared %zu failed\n", bytes); std::exit(4); }
+        std::memset([b contents], 0, bytes);
+        impl_->track(b);
+        r.handle = (__bridge_retained void*) b;
+        r.ptr = [b contents];
+    }
+    allocated_ += bytes;
+    r.bytes = bytes;
+    return r;
+}
+Buffer Context::upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges) {
+    Buffer r;
+    r.chunks = std::make_shared<std::vector<void*>>();
+    r.starts = std::make_shared<std::vector<size_t>>();
+    const size_t ST = 64u << 20;
+    id<MTLBuffer> st = [impl_->dev newBufferWithLength:ST options:MTLResourceStorageModeShared];
+    size_t total = 0;
+    for (const auto& rg : ranges) {
+        const size_t n = rg.second - rg.first;
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+        if (!b || !st) { std::fprintf(stderr, "mtl: %zu bytes of VRAM for the weights failed\n", n); std::exit(4); }
+        for (size_t o = 0; o < n; o += ST) @autoreleasepool {
+            const size_t k = std::min(ST, n - o);
+            std::memcpy([st contents], (const uint8_t*) p + rg.first + o, k);
+            id<MTLCommandBuffer> cb = [impl_->q commandBuffer];
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromBuffer:st sourceOffset:0 toBuffer:b destinationOffset:o size:k];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) { std::fprintf(stderr, "mtl: weight upload failed: %s\n", [[cb.error localizedDescription] UTF8String]); std::exit(5); }
+        }
+        impl_->track(b);
+        r.chunks->push_back((__bridge_retained void*) b);
+        r.starts->push_back(rg.first);
+        total += n;
+    }
+    allocated_ += total;
+    r.handle = (*r.chunks)[0];
+    r.ptr = (void*) p;
+    r.bytes = ranges.back().second;
+    std::fprintf(stderr, "mtl: %.2f GB of weights copied to VRAM as %zu buffers\n", total / 1e9, ranges.size());
     return r;
 }
 
@@ -1076,6 +1298,7 @@ void Context::free(Buffer& b) {
     }
     if (b.handle) {
         const bool tracked = !b.bias;
+        if (impl_->discrete && tracked) { std::lock_guard<std::mutex> lk(managed_mu()); managed_map().erase((uintptr_t) b.ptr); }
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
         if (tracked) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
         x = nil;
@@ -1419,14 +1642,17 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
         mark_arena(impl_->arena, enc);
         const size_t nd = std::min(count, ds.size());
         for (size_t i = 0; i < nd; ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (i > 0 && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
         }
         [enc endEncoding];
+        impl_->end_live.swap(impl_->end_sync);
+        impl_->end_sync.clear();
+        impl_->encode_back(cb, impl_->end_live);
         [cb commit];
         impl_->touch();
         if (spin) {
@@ -1439,6 +1665,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
+        impl_->land(impl_->end_live);
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
@@ -1448,10 +1675,10 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     @autoreleasepool {
         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
         mark_arena(impl_->arena, enc);
         for (size_t i = 0; i < ds.size(); ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (i > 0 && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode(enc, ds[i]);
         }
         [enc endEncoding];
@@ -1734,6 +1961,7 @@ Context::~Context() {
     }
     impl_->ka_stop.store(true);          // then the GPU keep-alive thread
     if (impl_->ka.joinable()) impl_->ka.join();
+#if STRATA_SDK15
     if (@available(macOS 15.0, *)) {      // main's residency-set teardown (kept in the merge; the PR's destructor did not have it)
         if (impl_->residency_set != nil) {
             id<MTLResidencySet> rs = (id<MTLResidencySet>)impl_->residency_set;
@@ -1742,6 +1970,7 @@ Context::~Context() {
             impl_->residency_set = nil;
         }
     }
+#endif
     delete impl_;
 }
 
@@ -1771,11 +2000,11 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             // an empty segment (two cuts at one index: the MoE split's second cut sits where the first one's wait
             // is) gets no encoder at all
             if (i == end && !waits.empty()) return;
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
             mark_arena(impl_->arena, enc);
             const size_t first = i;
             for (; i < end; ++i) {
-                if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                if (i > first && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 encode(enc, ds[i]);
             }
             [enc endEncoding];
@@ -1790,6 +2019,9 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
                 [cb encodeWaitForEvent:ev value:base + 2 * s + 2];
             }
         }
+        impl_->end_live.swap(impl_->end_sync);
+        impl_->end_sync.clear();
+        impl_->encode_back(cb, impl_->end_live);
         seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
         const double t_commit0 = now_s();
         [cb commit];
@@ -1863,6 +2095,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
+        impl_->land(impl_->end_live);
         const double gpu = cb.GPUEndTime - cb.GPUStartTime;
         seg_tm_.gpu_ms += gpu * 1e3;
         return gpu;
@@ -1927,11 +2160,11 @@ double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_
             if (barrier_between) [c setBarrier];
         }
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
         for (id<MTLBuffer> b in used) [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         for (int r = 0; r < reps; ++r) {
             [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, ds.size())];
-            if (barrier_between) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (barrier_between) if (!impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         [enc endEncoding];
         [cb commit];

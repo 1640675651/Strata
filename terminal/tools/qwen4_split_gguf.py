@@ -168,7 +168,13 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    for t in r.tensors:
+    # a source of several shards (llama.cpp's split.count; ggml-org's shard 1 holds the metadata alone): every shard's tensors
+    readers = [r]
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", src.name)
+    if m and int(meta.get("split.count", 1) or 1) > 1:
+        readers += [gguf.GGUFReader(str(src.with_name("%s-%05d-of-%s.gguf" % (m.group(1), k, m.group(3)))))
+                    for k in range(int(m.group(2)) + 1, int(m.group(3)) + 1)]
+    for t in (t for rd in readers for t in rd.tensors):
         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
             continue
         data = t.data

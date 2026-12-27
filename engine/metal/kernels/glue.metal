@@ -76,6 +76,22 @@ kernel void moe_combine_sh2(device const float* ye [[buffer(0)]], device const i
     bo[gid] = fma(gs, sh, s);
 }
 
+// The routed experts on the CPU (src/engine/cpu_moe.hpp).  moe_export: the FFN input's rows, the picks and their weights into the RAM the
+// host reads; grid ceil(max(n_tok * n_embd) / 256), 256 threads.  moe_combine_cpu: bo = the host's sum + sigmoid(sg) * shared expert.
+kernel void moe_export(device const float* x [[buffer(0)]], device const int* ids [[buffer(1)]], device const float* w [[buffer(2)]],
+                       device float* xo [[buffer(3)]], device int* io [[buffer(4)]], device float* wo [[buffer(5)]],
+                       constant GlueArgs& a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < a.n_tok * a.n_embd) xo[gid] = x[gid];
+    if (gid < a.n_tok * a.topk) { io[gid] = ids[gid]; wo[gid] = w[gid]; }
+}
+kernel void moe_combine_cpu(device const float* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
+                            device float* bo [[buffer(3)]], constant GlueArgs& a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd;
+    if (t >= a.n_tok) return;
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    bo[gid] = fma(gs, ysh[gid], yc[gid]);
+}
+
 // slc_touch: reads n16 16-byte words (a weight range the next kernels will need) so they sit in the SLC; the xor is
 // written only if it equals a value it never takes (keeps the loads alive).  grid (ceil(n16 / 1024)), 256 threads,
 // 4 words a thread.

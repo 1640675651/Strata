@@ -8,6 +8,7 @@
 
 namespace strata::metal_engine { void missing(const char* name); }
 
+#if !defined(__x86_64__)   // (an Intel Mac links the real x86 rows)
 namespace strata::kernels::cpu {
 
 bool iq512_gather_on() noexcept { return false; }
@@ -31,3 +32,4 @@ void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, flo
 }
 
 }  // namespace strata::kernels::cpu
+#endif

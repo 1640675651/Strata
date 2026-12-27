@@ -334,6 +334,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
 // blocks' order, so the ids are bitwise qsa_topk2's.  Not for the batch rows (rinfo).
 #define TOPK_SPLIT 32
 #define TOPK_SLOT ((QBUDGET + 3) / 4 + 8)
+#if __METAL_VERSION__ >= 320   // (lambdas: macOS 15; without them the window keeps qsa_topk2)
 // the slice's / candidates' radix select: the `need`-th largest key, weights w(i) (0 = left out); returns T, *need_eq
 template <typename WK>
 static inline uint topk_radix(uint n, WK wk, uint need, threadgroup atomic_uint* hist, threadgroup uint* sgs,
@@ -474,3 +475,4 @@ kernel void qsa_topk_merge(device const float* scores [[buffer(0)]], device cons
         for (uint c = 0; c < take; ++c) out[off + c] = int(4 * b + c);
     }, sgs, sgs2, tid, sg, lane);
 }
+#endif

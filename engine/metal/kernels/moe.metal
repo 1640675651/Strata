@@ -182,6 +182,67 @@ kernel void moe_plan(device const int* ids [[buffer(0)]], device const float* w 
 #endif
 }
 
+// The plan of the picks a discrete GPU holds (src/engine/expert_slots.hpp): smap[e] = the expert's slot, -1 = the CPU's.  The groups carry the
+// SLOT where moe_plan's carry the expert, so moe_gu / moe_down read a slot buffer laid out as the file is (all gates, all ups, all downs);
+// a CPU pick's P_TOKENT is -1.  One threadgroup of n_expert threads, windows of up to P_MAXE picks.
+kernel void moe_plan_slots(device const int* ids [[buffer(0)]], device const float* w [[buffer(1)]], device const int* smap [[buffer(2)]],
+                           device int* plan [[buffer(3)]], constant MoeArgs& a [[buffer(4)]],
+                           ushort tid [[thread_position_in_threadgroup]], ushort nth [[threads_per_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup int s_grp[32], s_ent[32];
+    const int ne = int(a.n_tok * a.topk), e = tid;
+    const int slot = e < int(a.n_expert) ? smap[e] : -1;
+    int cnt = 0;
+    if (slot >= 0)
+        for (int i = 0; i < ne; ++i) cnt += ids[i] == e;
+    const int has = cnt > 0;
+    const int pg = simd_prefix_exclusive_sum(has), pe = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31) { s_grp[sg] = pg + has; s_ent[sg] = pe + cnt; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        int og = 0, oe = 0;
+        for (int i = 0; i < (int(nth) + 31) / 32; ++i) {
+            const int g = s_grp[i], n = s_ent[i];
+            s_grp[i] = og;
+            s_ent[i] = oe;
+            og += g;
+            oe += n;
+        }
+        plan[P_NG] = og;
+        plan[P_IGU] = int(a.gx_gu); plan[P_IGU + 1] = og; plan[P_IGU + 2] = 1;
+        plan[P_IDN] = int(a.gx_dn); plan[P_IDN + 1] = og; plan[P_IDN + 2] = 1;
+        plan[P_GSTART + og] = oe;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < ne; i += nth) if (smap[ids[i]] < 0) plan[P_TOKENT + i] = -1;
+    if (has) {
+        const int gi = s_grp[sg] + pg, off = s_ent[sg] + pe;
+        plan[P_GEXP + gi] = slot;
+        plan[P_GSTART + gi] = off;
+        int j = 0;
+        for (int i = 0; i < ne; ++i)
+            if (ids[i] == e) {
+                plan[P_ETOK + off + j] = i / int(a.topk);
+                plan[P_EW + off + j] = as_type<int>(w[i]);
+                plan[P_TOKENT + i] = off + j;
+                ++j;
+            }
+    }
+}
+// bo = the CPU's sum + the GPU's picks in their own order + sigmoid(sg) * shared expert; grid ceil(n_tok * n_embd / 256), 256 threads
+kernel void moe_combine_slots(device const float* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
+                              device float* bo [[buffer(3)]], device const float* ye [[buffer(4)]], device const int* plan [[buffer(5)]],
+                              constant MoeArgs& a [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.n_embd, c = gid % a.n_embd;
+    if (t >= a.n_tok) return;
+    float s = yc[gid];
+    for (uint k = 0; k < a.topk; ++k) {
+        const int en = plan[P_TOKENT + t * a.topk + k];
+        if (en >= 0) s += ye[uint(en) * a.n_embd + c];
+    }
+    bo[gid] = fma(1.0f / (1.0f + exp(-sg[t])), ysh[gid], s);
+}
+
 // The router's tail for the window, then the plan, in one threadgroup of n_expert (512) threads: simdgroup t routes
 // token t exactly as native_router.cu (pinned llama.cpp topk-moe): softmax over the 512 logits, top 10 by
 // probability (equal values: the lower expert index), weights = p / max(sum of the selected, 2^-14), the sum taken

@@ -171,7 +171,33 @@ public:
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
     void flush_archives();   // persist any updated MTLBinaryArchive caches to disk
 
-    Buffer alloc(size_t bytes);                  // shared storage, zeroed
+    Buffer alloc(size_t bytes);                  // shared storage, zeroed (a discrete GPU: managed, see below)
+    // ---- a discrete GPU (an Intel Mac's Radeon): its memory is not the CPU's.  alloc() gives MANAGED buffers there: the kernels read and
+    // write the copy in VRAM, Buffer::ptr is the copy in RAM, and the two are brought together only where the host asks:
+    //   wrote()       the host changed these bytes: the next command buffer sees them
+    //   pull()        waits, then the host copy of these ranges is the GPU's
+    //   end_sync()    the ranges to pull at the end of the next run_graph / run_graph_seg (that one only)
+    // On Apple Silicon all of them do nothing.
+    struct Span { const Buffer* b = nullptr; size_t off = 0, bytes = 0; };
+    bool discrete() const;
+    void wrote(const Buffer& b, size_t off = 0, size_t bytes = (size_t) -1);
+    void pull(const std::vector<Span>& v);
+    void end_sync(std::vector<Span> v);
+    // host copies done by code that knows only addresses (the conversation snapshots through src/gpu/runtime.cpp's memcpy): before
+    // reading [p, p + n) and after writing it.  Nothing happens for an address outside this process's managed buffers.
+    static void host_reads(const void* p, size_t n);
+    static void host_wrote(const void* p, size_t n);
+    Buffer alloc_shared(size_t bytes);           // shared storage (RAM) on every GPU: the hand-over between the host's turn and the kernels
+    // a discrete GPU's private memory, and copies into it beside the running graphs (their own queue): the caller fills copy_staging(n)
+    // (after copy_wait()), copy_commit() sends it, copy_wait() returns when it has landed.  Nothing may read the targets meanwhile.
+    struct Copy { size_t src, dst, bytes; };
+    Buffer alloc_private(size_t bytes);          // handle null: no such block
+    uint64_t vram_left() const;                  // recommended working set - what this process has allocated on the device
+    uint8_t* copy_staging(size_t bytes);
+    void copy_commit(const Buffer& to, const std::vector<Copy>& v);
+    void copy_wait();
+    // [begin, end) byte ranges of host memory copied to VRAM (private storage), bound by their offsets from p; Buffer::ptr stays p
+    Buffer upload_ranges(const void* p, const std::vector<std::pair<size_t, size_t>>& ranges);
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)

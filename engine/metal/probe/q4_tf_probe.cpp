@@ -157,8 +157,9 @@ int main(int argc, char** argv) {
         std::vector<int32_t> oid((size_t) j.rows * K);
         std::vector<float> olg((size_t) j.rows * K), lse((size_t) j.rows);
         bool nan = false;
-        for (int r0 = 0; r0 < j.rows; r0 += 8) {
-            const int T = std::min(8, j.rows - r0);
+        static const int WT = std::getenv("Q4_TF_T") ? std::max(1, std::min(8, std::atoi(std::getenv("Q4_TF_T")))) : 8;   // rows a scored window
+        for (int r0 = 0; r0 < j.rows; r0 += WT) {
+            const int T = std::min(WT, j.rows - r0);
             int32_t win[8], out[8] = {};
             for (int t = 0; t < T; ++t) win[t] = (int32_t) ids[(size_t) (j.off + r0 + t)];
             if (!strata::metal_engine::window_run(w, T, win, j.off + r0, true, out, err)) { std::printf("%s: window at row %d failed: %s\n", j.id.c_str(), r0, err.c_str()); return 7; }

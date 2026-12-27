@@ -70,6 +70,46 @@ static inline void gemv_iq4xs_add(device const uchar* row, int u, device const f
         acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
 }
 
+#ifdef STRATA_WIDE_LOADS
+static_assert(sizeof(packed_uint4) == 16 && alignof(packed_uint4) == 4, "packed_uint4: 16 bytes, 4-byte aligned");
+// The same sums in the same order (the same bits) with 16-byte loads: a GPU with its own memory (AMD) pays for every load instruction,
+// so the 32 codes come as three loads instead of sixteen, and x as float4.  A block is 34 bytes: its codes start 2 bytes past a 4-byte
+// boundary when u is even.
+static inline void gemv_q8_0_add(device const uchar* row, int u, device const float* xp, int x_stride,
+                                 thread float* acc) {
+    device const uchar* b = row + 34 * u;
+    uint v[8];
+    float scale;
+    if (u & 1) {
+        device const packed_uint4* w = (device const packed_uint4*)(b + 2);
+        const uint4 a = w[0], c = w[1];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = c.x; v[5] = c.y; v[6] = c.z; v[7] = c.w;
+        scale = rdh(b);
+    } else {
+        device const packed_uint4* w = (device const packed_uint4*)b;
+        const uint4 a = w[0], c = w[1];
+        const uint e = *(device const ushort*)(b + 32);
+        scale = float(as_type<half>(ushort(a.x & 0xFFFF)));
+        v[0] = (a.x >> 16) | (a.y << 16); v[1] = (a.y >> 16) | (a.z << 16); v[2] = (a.z >> 16) | (a.w << 16); v[3] = (a.w >> 16) | (c.x << 16);
+        v[4] = (c.x >> 16) | (c.y << 16); v[5] = (c.y >> 16) | (c.z << 16); v[6] = (c.z >> 16) | (c.w << 16); v[7] = (c.w >> 16) | (e << 16);
+    }
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const float4 l = float4(as_type<char4>(v[k])), h = float4(as_type<char4>(v[k + 4]));
+        for (int t = 0; t < NTOK; ++t) {
+            device const float4* xt = (device const float4*)(xp + t * x_stride + 32 * u);
+            const float4 xl = xt[k], xh = xt[k + 4];
+            s0[t] = fma(l.z, xl.z, fma(l.x, xl.x, s0[t]));
+            s1[t] = fma(l.w, xl.w, fma(l.y, xl.y, s1[t]));
+            s2[t] = fma(h.z, xh.z, fma(h.x, xh.x, s2[t]));
+            s3[t] = fma(h.w, xh.w, fma(h.y, xh.y, s3[t]));
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
+}
+#else
 static inline void gemv_q8_0_add(device const uchar* row, int u, device const float* xp, int x_stride,
                                  thread float* acc) {
     device const uchar* b = row + 34 * u;
@@ -96,6 +136,7 @@ static inline void gemv_q8_0_add(device const uchar* row, int u, device const fl
     for (int t = 0; t < NTOK; ++t)
         acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
 }
+#endif
 
 static inline void gemv_q6k_add(device const uchar* row, int u, device const float* xp, device const float* s16,
                                 int x_stride, int s16_stride, thread float* acc) {

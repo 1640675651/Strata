@@ -45,6 +45,9 @@ target_compile_definitions(mtl_rt_core PRIVATE
   STRATA_GGML_COMMON_DEFAULT="${GGML_COMMON}"
   STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(mtl_rt_core PUBLIC "-framework Metal" "-framework Foundation")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  target_link_libraries(mtl_rt_core PUBLIC "-framework CoreGraphics")   # an Intel Mac lists its GPUs only to a program that links it
+endif()
 # mtl_rt: the core plus main's reference quant table (ref_quant) and the gguf::type_geometry answer built on it; what the Qwen /
 # DeepSeek engines, their parity programs and the kernel tree link.
 add_library(mtl_rt STATIC src/ref_quant.cpp src/gguf_geometry_ref.cpp)
@@ -218,7 +221,11 @@ else()
 endif()
 if(STRATA_OWN_CPU_QUANT)
   set(STRATA_QUANT_ROOT ${STRATA_ROOT})
-  set(STRATA_CPU_X86 OFF)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")   # an Intel Mac: the x86 tiers (AVX2) of the quant layer
+    set(STRATA_CPU_X86 ON)
+  else()
+    set(STRATA_CPU_X86 OFF)
+  endif()
   include(${STRATA_ROOT}/cmake/backends/quant.cmake)
   strata_quant_layer()
 endif()
@@ -236,6 +243,20 @@ set(STRATA_METAL_HOST_SOURCES
   ${S}/spec/suffix_drafter.cpp ${S}/spec/pack_bpe_codec.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)   # Gyro: the Hadamard rotation, the scalar trellis rows
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")   # an Intel Mac: the x86 expert rows, with the flags cmake/backends/cpu.cmake gives them
+  set(_c ${S}/kernels/cpu)
+  list(APPEND STRATA_METAL_HOST_SOURCES ${_c}/iq_avx512.cpp ${_c}/iq_avx2.cpp ${_c}/kq_avx2.cpp ${_c}/kq_dots_avx2.cpp ${_c}/kq_avx512.cpp
+       ${_c}/kq_avx1.cpp ${_c}/q2_avx1.cpp ${_c}/q2_avx2.cpp ${_c}/iq_avx1.cpp ${_c}/nvfp4_avx512.cpp ${_c}/nvfp4_avx2.cpp ${_c}/tq_avx2.cpp
+       ${_c}/tq_avx512.cpp ${_c}/expert.cpp)
+  set(_f512 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mavx2;-mf16c;-mfma")
+  set_source_files_properties(${_c}/iq_avx512.cpp ${_c}/nvfp4_avx512.cpp ${_c}/kq_avx512.cpp ${_c}/tq_avx512.cpp ${_c}/expert.cpp
+                              PROPERTIES COMPILE_OPTIONS "${_f512}")
+  set_source_files_properties(${_c}/iq_avx2.cpp ${_c}/kq_avx2.cpp ${_c}/kq_dots_avx2.cpp ${_c}/nvfp4_avx2.cpp ${_c}/tq_avx2.cpp ${_c}/q2_avx2.cpp
+                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_c}/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+  set_source_files_properties(${_c}/q2_avx1.cpp ${_c}/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_source_files_properties(${_c}/iq_avx2.cpp ${_c}/q2_avx2.cpp PROPERTIES COMPILE_DEFINITIONS "STRATA_AVXVNNI=0")
+endif()
 set_source_files_properties(${S}/core/device.cu ${S}/core/pinned.cu
                             PROPERTIES LANGUAGE CXX)
 
@@ -245,6 +266,9 @@ file(GLOB STRATA_METAL_ENGINE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_D
 
 if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter entry points; Metal has its own loop in src/engine/loop.inc
   list(APPEND STRATA_METAL_HOST_SOURCES ${S}/kernels/loop_adapter_stub.cpp)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/engine/cpu_gemm.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
 add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)

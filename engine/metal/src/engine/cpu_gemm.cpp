@@ -1,0 +1,209 @@
+// see cpu_gemm.hpp
+#include "cpu_gemm.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#include <immintrin.h>
+
+namespace strata::metal_engine {
+namespace {
+#define AI static inline __attribute__((always_inline))
+#define KEEP(x) asm("" : "+x"(x))   // keeps the compiler from regrouping the sums (it then runs out of registers)
+AI void tr8(__m256i* v) {   // 8x8 transpose of 32-bit items
+    __m256i a[8], b[8];
+    for (int i = 0; i < 4; ++i) { a[2 * i] = _mm256_unpacklo_epi32(v[2 * i], v[2 * i + 1]); a[2 * i + 1] = _mm256_unpackhi_epi32(v[2 * i], v[2 * i + 1]); }
+    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) { b[4 * i + 2 * j] = _mm256_unpacklo_epi64(a[4 * i + j], a[4 * i + 2 + j]); b[4 * i + 2 * j + 1] = _mm256_unpackhi_epi64(a[4 * i + j], a[4 * i + 2 + j]); }
+    for (int i = 0; i < 4; ++i) { v[i] = _mm256_permute2x128_si256(b[i], b[i + 4], 0x20); v[i + 4] = _mm256_permute2x128_si256(b[i], b[i + 4], 0x31); }
+}
+// ---- Q4_K
+struct Act4 { int8_t q[256]; int32_t bp[4]; float d; float pad[3]; };              // one 256-value block of one token
+struct alignas(32) Pk4 { uint8_t q[4][8][32]; int32_t sc[8][8]; int32_t mn[4][8]; float d[8], dm[8]; };   // one block of 8 rows
+static void prep4(const uint8_t* a, int nb, Act4* o) {   // from Q8_K (d, qs, bsums)
+    for (int i = 0; i < nb; ++i, a += 292) { memcpy(&o[i].d, a, 4); memcpy(o[i].q, a + 4, 256); int16_t b[16]; memcpy(b, a + 260, 32);
+        for (int j = 0; j < 4; ++j) o[i].bp[j] = (int32_t) ((uint32_t) (uint16_t) (b[4 * j] + b[4 * j + 1]) | (uint32_t) (uint16_t) (b[4 * j + 2] + b[4 * j + 3]) << 16); }
+}
+static void pack4(const uint8_t* w, size_t rb, int nb, Pk4* o) {
+    for (int i = 0; i < nb; ++i, w += 144) {
+        for (int j = 0; j < 4; ++j) { __m256i v[8]; for (int r = 0; r < 8; ++r) { v[r] = _mm256_loadu_si256((const __m256i*) (w + r * rb + 16 + 32 * j)); } tr8(v); for (int k = 0; k < 8; ++k) _mm256_store_si256((__m256i*) o[i].q[j][k], v[k]); }
+        for (int r = 0; r < 8; ++r) { const uint8_t* x = w + r * rb; _mm_prefetch((const char*) x + 1024, _MM_HINT_T0); _mm_prefetch((const char*) x + 1088, _MM_HINT_T0); _mm_prefetch((const char*) x + 1152, _MM_HINT_T0);
+            uint32_t u0, u1, u2; memcpy(&u0, x + 4, 4); memcpy(&u1, x + 8, 4); memcpy(&u2, x + 12, 4);
+            const uint64_t s = (uint64_t) (u0 & 0x3f3f3f3fu) | (uint64_t) ((u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4)) << 32, m = (uint64_t) (u1 & 0x3f3f3f3fu) | (uint64_t) (((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4)) << 32;
+            for (int g = 0; g < 8; ++g) { const int z = (s >> (8 * g)) & 63; o[i].sc[g][r] = z | z << 16; }
+            for (int g = 0; g < 4; ++g) o[i].mn[g][r] = (int) ((m >> (16 * g)) & 63) | (int) ((m >> (16 * g + 8)) & 63) << 16;
+            const __m128 dd = _mm_cvtph_ps(_mm_cvtsi32_si128((int) (x[0] | x[1] << 8 | x[2] << 16 | (uint32_t) x[3] << 24))); alignas(16) float f[4]; _mm_store_ps(f, dd); o[i].d[r] = f[0]; o[i].dm[r] = f[1]; }
+    }
+}
+template <int T> AI void ker4(const Pk4* p, int nb, const Act4* const* act, __m256* res) {
+    __m256 acc[T]; for (int t = 0; t < T; ++t) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        __m256i is[T]; for (int t = 0; t < T; ++t) is[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            __m256i s0[T], s1[T]; for (int t = 0; t < T; ++t) s0[t] = s1[t] = _mm256_setzero_si256();
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 8; ++k) {
+                const __m256i q = _mm256_load_si256((const __m256i*) p[b].q[j][k]), lo = _mm256_set1_epi8(15), w0 = _mm256_and_si256(q, lo), w1 = _mm256_and_si256(_mm256_srli_epi16(q, 4), lo);
+#pragma clang loop unroll(full)
+                for (int t = 0; t < T; ++t) { const int8_t* a = act[t][b].q + 64 * j + 4 * k;
+                    s0[t] = _mm256_add_epi16(s0[t], _mm256_maddubs_epi16(w0, _mm256_castps_si256(_mm256_broadcast_ss((const float*) a))));
+                    s1[t] = _mm256_add_epi16(s1[t], _mm256_maddubs_epi16(w1, _mm256_castps_si256(_mm256_broadcast_ss((const float*) (a + 32))))); KEEP(s0[t]); KEEP(s1[t]); }
+            }
+            const __m256i c0 = _mm256_load_si256((const __m256i*) p[b].sc[2 * j]), c1 = _mm256_load_si256((const __m256i*) p[b].sc[2 * j + 1]);
+            for (int t = 0; t < T; ++t) is[t] = _mm256_add_epi32(is[t], _mm256_add_epi32(_mm256_madd_epi16(s0[t], c0), _mm256_madd_epi16(s1[t], c1)));
+        }
+        for (int t = 0; t < T; ++t) {
+            __m256i m = _mm256_setzero_si256(); for (int g = 0; g < 4; ++g) m = _mm256_add_epi32(m, _mm256_madd_epi16(_mm256_load_si256((const __m256i*) p[b].mn[g]), _mm256_castps_si256(_mm256_broadcast_ss((const float*) &act[t][b].bp[g]))));
+            const __m256 v = _mm256_fmsub_ps(_mm256_load_ps(p[b].d), _mm256_cvtepi32_ps(is[t]), _mm256_mul_ps(_mm256_load_ps(p[b].dm), _mm256_cvtepi32_ps(m)));
+            acc[t] = _mm256_fmadd_ps(v, _mm256_broadcast_ss(&act[t][b].d), acc[t]);
+        }
+    }
+    for (int t = 0; t < T; ++t) res[t] = acc[t];
+}
+// f(token, 8 results) for every token of 8 rows
+template <class Fn> AI void rows4(const Pk4* p, int nb, const Act4* const* act, int n, Fn&& f) {
+    __m256 r[6]; int t = 0;
+    for (; n - t >= 6; t += 6) { ker4<6>(p, nb, act + t, r); for (int i = 0; i < 6; ++i) f(t + i, r[i]); }
+    switch (n - t) { case 5: ker4<5>(p, nb, act + t, r); break; case 4: ker4<4>(p, nb, act + t, r); break; case 3: ker4<3>(p, nb, act + t, r); break; case 2: ker4<2>(p, nb, act + t, r); break; case 1: ker4<1>(p, nb, act + t, r); break; default: break; }
+    for (int i = 0; t + i < n; ++i) f(t + i, r[i]);
+}
+AI __m256 exp8(__m256 x) {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.f)), _mm256_set1_ps(88.f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504f)), 8);
+    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+    x = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), x);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    for (float c : {1.3981999507e-3f, 8.3334519073e-3f, 4.1665795894e-2f, 1.6666665459e-1f, 5.0000001201e-1f, 1.f, 1.f}) p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(c));
+    return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23)));
+}
+constexpr int STRIP = 64;   // rows of down a thread sums over all experts
+}  // namespace
+
+bool CpuGemm::supported(int gu_type, int d_type, int n_embd, int n_ff) {
+    return gu_type == 12 && d_type == 12 && n_embd % 256 == 0 && n_ff % 256 == 0 && n_embd <= 4096 && n_ff <= 4096;
+}
+
+void CpuGemm::init(const kernels::cpu::NativeFmt& f, int topk, int max_tok) {
+    f_ = f;
+    N_ = (int) f.n_embd; F_ = (int) f.n_ff; K_ = topk; M_ = max_tok;
+    nba_ = N_ / 256; nbh_ = F_ / 256;
+    gs_ = f.gu_row * (size_t) F_;
+    ds_ = f.d_row * (size_t) N_;
+    act_.resize((size_t) M_ * nba_ * sizeof(Act4));
+    hq_.resize((size_t) M_ * K_ * nbh_ * sizeof(Act4));
+    h_.resize((size_t) M_ * K_ * F_);
+    ent_.resize((size_t) M_ * K_);
+    left_ = std::vector<std::atomic<int>>(4096);
+}
+
+void CpuGemm::begin(const Layer& L, int T, const float* x, const int32_t* ids, const float* w, float* out, int nth) {
+    L_ = L; T_ = T; x_ = x; ids_ = ids; w_ = w; out_ = out; nth_ = nth;
+    int ne = 0;
+    for (int i = 0; i < T * K_; ++i) ne = std::max(ne, ids[i] + 1);
+    std::vector<int> cnt((size_t) ne + 1, 0);
+    for (int i = 0; i < T * K_; ++i) ++cnt[(size_t) ids[i]];
+    start_.assign(1, 0);
+    exp_.clear();
+    std::vector<int> at((size_t) ne, 0);
+    for (int e = 0; e < ne; ++e) if (cnt[(size_t) e]) { at[(size_t) e] = start_.back(); exp_.push_back(e); start_.push_back(start_.back() + cnt[(size_t) e]); }
+    for (int i = 0; i < T * K_; ++i) ent_[(size_t) at[(size_t) ids[i]]++] = i;
+    // units of about the same work: reading an expert's weights costs about as much as 3 tokens; the large ones first
+    const int ng = (int) exp_.size();
+    const auto n = [this](int g) { return start_[(size_t) g + 1] - start_[(size_t) g]; };
+    const double lim = (3.0 * ng + T * K_) / (nth * 8);
+    un_.clear();
+    for (int g = 0; g < ng; ++g) {
+        const int cut = std::clamp((int) ((3 + n(g)) / lim + 0.99), 1, F_ / 32);
+        for (int c = 0; c < cut; ++c) un_.push_back({g, F_ * c / cut / 32 * 32, c + 1 == cut ? F_ : F_ * (c + 1) / cut / 32 * 32, cut});
+        left_[(size_t) g].store(cut, std::memory_order_relaxed);
+    }
+    std::stable_sort(un_.begin(), un_.end(), [&](const Unit& a, const Unit& b) { return (3 + n(a.g)) * (a.hi - a.lo) > (3 + n(b.g)) * (b.hi - b.lo); });
+    qa_ = qu_ = qd_ = bc_ = 0;
+}
+
+void CpuGemm::barrier() {
+    const int g = bg_.load(std::memory_order_acquire);
+    if (bc_.fetch_add(1, std::memory_order_acq_rel) + 1 == nth_) { bc_.store(0, std::memory_order_relaxed); bg_.store(g + 1, std::memory_order_release); }
+    else while (bg_.load(std::memory_order_acquire) == g) _mm_pause();
+}
+
+void CpuGemm::work(int) {
+    alignas(32) Pk4 buf[16];
+    static thread_local std::vector<const Act4*> aq;
+    static thread_local std::vector<float> tg, tu;
+    static thread_local std::vector<uint8_t> q8;
+    q8.resize(std::max(f_.act_bytes, f_.h_bytes) + 64);
+    Act4* act = (Act4*) act_.data();
+    Act4* hq = (Act4*) hq_.data();
+    for (int t; (t = qa_++) < T_;) {
+        kernels::cpu::native_quant_act(f_, x_ + (size_t) t * N_, q8.data());
+        prep4(q8.data(), nba_, act + (size_t) t * nba_);
+    }
+    barrier();
+    for (int u; (u = qu_++) < (int) un_.size();) {
+        const Unit U = un_[(size_t) u];
+        const int a = start_[(size_t) U.g], n = start_[(size_t) U.g + 1] - a;
+        const size_t e = (size_t) exp_[(size_t) U.g];
+        aq.resize((size_t) n); tg.resize((size_t) n * STRIP); tu.resize((size_t) n * STRIP);
+        for (int k = 0; k < n; ++k) aq[(size_t) k] = act + (size_t) (ent_[(size_t) (a + k)] / K_) * nba_;
+        for (int r = U.lo; r < U.hi; r += STRIP) {
+            const int m = std::min(U.hi - r, STRIP);
+            for (int w = 0; w < 2; ++w) {
+                float* to = w ? tu.data() : tg.data();
+                const uint8_t* src = (w ? L_.up : L_.gate) + e * gs_;
+                for (int j = 0; j < m; j += 8) {
+                    pack4(src + (size_t) (r + j) * f_.gu_row, f_.gu_row, nba_, buf);
+                    rows4(buf, nba_, aq.data(), n, [&](int q, __m256 y) __attribute__((always_inline)) { _mm256_storeu_ps(to + (size_t) q * STRIP + j, y); });
+                }
+            }
+            const __m256 one = _mm256_set1_ps(1.f);
+            for (int k = 0; k < n; ++k) {
+                float* h = h_.data() + (size_t) (a + k) * F_ + r;
+                for (int j = 0; j < m; j += 8) {
+                    const __m256 g = _mm256_loadu_ps(tg.data() + (size_t) k * STRIP + j);
+                    _mm256_storeu_ps(h + j, _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, exp8(_mm256_sub_ps(_mm256_setzero_ps(), g)))), _mm256_loadu_ps(tu.data() + (size_t) k * STRIP + j)));
+                }
+            }
+        }
+        if (left_[(size_t) U.g].fetch_sub(1, std::memory_order_acq_rel) == 1)   // the expert's last range: its h is whole
+            for (int k = 0; k < n; ++k) {
+                kernels::cpu::native_quant_h(f_, h_.data() + (size_t) (a + k) * F_, q8.data());
+                prep4(q8.data(), nbh_, hq + (size_t) (a + k) * nbh_);
+            }
+    }
+    barrier();
+    // a thread takes a strip of output rows and sums it over the experts in their order: no two threads write one value, and the same bits
+    // come out whatever the thread count
+    tg.resize((size_t) T_ * STRIP + 16);
+    float* o = (float*) (((uintptr_t) tg.data() + 31) & ~(uintptr_t) 31);
+    const int ng = (int) exp_.size();
+    for (int s; (s = qd_++) < (N_ + STRIP - 1) / STRIP;) {
+        const int r = s * STRIP, m = std::min(N_ - r, STRIP);
+        std::memset(o, 0, (size_t) T_ * STRIP * 4);
+        for (int g = 0; g < ng; ++g) {
+            const int a = start_[(size_t) g], n = start_[(size_t) g + 1] - a;
+            const uint8_t* src = L_.down + (size_t) exp_[(size_t) g] * ds_;
+            aq.resize((size_t) n);
+            for (int k = 0; k < n; ++k) aq[(size_t) k] = hq + (size_t) (a + k) * nbh_;
+            for (int j = 0; j < m; j += 8) {
+                pack4(src + (size_t) (r + j) * f_.d_row, f_.d_row, nbh_, buf);
+                rows4(buf, nbh_, aq.data(), n, [&](int q, __m256 y) __attribute__((always_inline)) {
+                    const int i = ent_[(size_t) (a + q)];
+                    float* d = o + (size_t) (i / K_) * STRIP + j;
+                    _mm256_store_ps(d, _mm256_fmadd_ps(y, _mm256_broadcast_ss(w_ + i), _mm256_load_ps(d)));
+                });
+            }
+        }
+        for (int t = 0; t < T_; ++t) std::memcpy(out_ + (size_t) t * N_ + r, o + (size_t) t * STRIP, (size_t) m * 4);
+    }
+}
+
+}  // namespace strata::metal_engine
+#else
+namespace strata::metal_engine {
+bool CpuGemm::supported(int, int, int, int) { return false; }
+void CpuGemm::init(const kernels::cpu::NativeFmt&, int, int) {}
+void CpuGemm::begin(const Layer&, int, const float*, const int32_t*, const float*, float*, int) {}
+void CpuGemm::work(int) {}
+}  // namespace strata::metal_engine
+#endif

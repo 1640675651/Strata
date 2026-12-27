@@ -38206,6 +38206,8 @@ int main(int argc, char** argv) {
             }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
             if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
+#elif defined(STRATA_GPU_METAL)   // no drafter: one-token windows (a second row costs as much as the first there)
+            if (first_window || !draft_on) T = 1;
 #else
             if (first_window) T = 1;
 #endif

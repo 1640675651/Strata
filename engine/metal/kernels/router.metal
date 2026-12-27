@@ -30,6 +30,7 @@ static inline void route_body(device const float* logits, device int* ids, devic
 #endif
 }
 
+#if __METAL_VERSION__ >= 320   // atomic_thread_fence: macOS 15; the window routes with moe_route
 template <int F>
 kernel void router_route(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                          device const float* s16 [[buffer(2)]], device float* logits [[buffer(3)]],
@@ -86,3 +87,4 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
 
 template [[host_name("router_route_30")]] kernel decltype(router_route<T_BF16>) router_route<T_BF16>;
 template [[host_name("router_route_0")]] kernel decltype(router_route<T_F32>) router_route<T_F32>;
+#endif

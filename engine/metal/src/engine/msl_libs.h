@@ -47,6 +47,8 @@ inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir +
 inline MslLib lib_prompt(const std::string& kq) {
     return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal", "prompt.metal"}, geo::prelude() + kq};
 }
+// ... and on a GPU without them, fp32 (prompt_big.inc)
+inline MslLib lib_prompt_ml() { return {{"prompt_ml.metal"}, std::string(kNoQuantHeader) + "#define GEO_TOPK " + std::to_string(geo::TOPK) + "\n"}; }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
 inline MslLib lib_prompt_qsa() { return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader}; }
 // the .strata experts of a prompt chunk on the matrix units: an MPP kernel (macOS 26); compiled only in pc_setup behind b.k4, like lib_prompt
