@@ -81,6 +81,8 @@ struct Context::Impl {
     std::vector<LibArch> archs;
     std::mutex arch_mu;
     uint64_t arch_hits = 0, arch_misses = 0;
+    id<MTLSharedEvent> ev_gpu = nil, ev_host = nil;   // run_graph_turns
+    uint64_t ev_turn = 0;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
@@ -2088,6 +2090,71 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             ev.signaledValue = base + 2 * s + 2;
         }
         impl_->ev_v = base + 2 * cuts.size() + 2;
+        const double t_wait0 = now_s();
+        [cb waitUntilCompleted];
+        seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+            std::exit(5);
+        }
+        impl_->land(impl_->end_live);
+        const double gpu = cb.GPUEndTime - cb.GPUStartTime;
+        seg_tm_.gpu_ms += gpu * 1e3;
+        return gpu;
+    }
+}
+
+double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
+                                void (*at_cut)(void*, int), void* user) {
+    for (size_t s = 0; s < cuts.size(); ++s)
+        if (waits.size() != cuts.size() || waits[s] < cuts[s] || waits[s] > (int) ds.size() || (s > 0 && (cuts[s] < cuts[s - 1] || waits[s] < waits[s - 1]))) {
+            std::fprintf(stderr, "mtl: run_graph_turns: bad cut or wait %zu\n", s);
+            std::exit(5);
+        }
+    @autoreleasepool {
+        if (impl_->ev_gpu == nil) { impl_->ev_gpu = [impl_->dev newSharedEvent]; impl_->ev_host = [impl_->dev newSharedEvent]; }
+        id<MTLSharedEvent> eg = impl_->ev_gpu, eh = impl_->ev_host;
+        const uint64_t base = impl_->ev_turn;
+        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        const double t_enc0 = now_s();
+        size_t i = 0;
+        auto encoder = [&](size_t end) {
+            if (i >= end) return;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+            mark_arena(impl_->arena, enc);
+            const size_t first = i;
+            for (; i < end; ++i) {
+                if (i > first && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[i]);
+            }
+            [enc endEncoding];
+            ++seg_tm_.n_enc;
+        };
+        for (size_t c = 0, w = 0; c < cuts.size() || w < waits.size();) {
+            if (c < cuts.size() && (cuts[c] < waits[w] || c == w)) { encoder((size_t) cuts[c]); [cb encodeSignalEvent:eg value:base + ++c]; }
+            else { encoder((size_t) waits[w]); [cb encodeWaitForEvent:eh value:base + ++w]; }
+        }
+        encoder(ds.size());
+        impl_->end_live.swap(impl_->end_sync);
+        impl_->end_sync.clear();
+        impl_->encode_back(cb, impl_->end_live);
+        seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
+        [cb commit];
+        impl_->touch();
+        ++seg_tm_.n_cb;
+        seg_tm_.n_dis += ds.size();
+        for (size_t s = 0; s < cuts.size(); ++s) {
+            const double t0 = now_s();
+            while (eg.signaledValue < base + s + 1)
+                if (cb.status >= MTLCommandBufferStatusCompleted) break;   // an error: reported below
+            const double t1 = now_s();
+            at_cut(user, (int) s);
+            eh.signaledValue = base + s + 1;
+            seg_tm_.spin_ms += (t1 - t0) * 1e3;
+            seg_tm_.cut_ms += (now_s() - t1) * 1e3;
+            ++seg_tm_.n_cut;
+        }
+        impl_->ev_turn = base + cuts.size();
         const double t_wait0 = now_s();
         [cb waitUntilCompleted];
         seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;

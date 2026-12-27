@@ -902,7 +902,8 @@ public:
     int big_rows();              // tokens a group, 0 = not on this Mac / model
     void big_init(int rows);
     void big_turn(int s);
-    bool big_chunk(const int32_t* tokens, int T, int64_t pos0, std::string& err);
+    bool big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std::string& err);
+    void big_src(int g);
     bool cpu_moe_open(std::string& err);
     bool upload_dense(std::string& err);
     void at_cut(int s) {
@@ -6813,12 +6814,24 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // Large groups; a short rest goes through the windows below.  STRATA_METAL_PROMPT=window (Strata sets it on macOS before 26, where the MPP
     // prompt kernels don't compile) does not turn this off, as it uses none of them: STRATA_METAL_PROMPT_CHUNK=0 does.
     if (const int C = !g_window->taps() ? g_window->big_rows() : 0; C > 0) {
-        std::vector<int32_t> tk32((size_t) C);
-        for (int k; n - c0 >= 16; c0 += k) {
-            k = (int) std::min<int64_t>(C, n - c0);
-            for (int i = 0; i < k; ++i) tk32[(size_t) i] = (int32_t) tokens[c0 + i];
-            if (!g_window->big_chunk(tk32.data(), k, pos0 + c0, err)) return false;
-            if (on_chunk && !on_chunk(nullptr, k, pos0 + c0, err)) return false;
+        // two groups at once (STRATA_METAL_PROMPT_PAIR=0: one): less than two full ones is halved
+        static const bool pair = std::getenv("STRATA_METAL_PROMPT_PAIR") == nullptr || std::atoi(std::getenv("STRATA_METAL_PROMPT_PAIR")) != 0;
+        std::vector<int32_t> tk32(2 * (size_t) C);
+        while (n - c0 >= 16) {
+            const int64_t left = n - c0;
+            int k[2] = {(int) std::min<int64_t>(C, left), 0};
+            if (pair && left >= 32) {
+                if (left < 2 * C) k[0] = (int) std::min<int64_t>(C, left >= 128 ? ((left + 1) / 2 + 63) / 64 * 64 : (left + 1) / 2);
+                k[1] = (int) std::min<int64_t>(C, left - k[0]);
+            }
+            for (int i = 0; i < k[0] + k[1]; ++i) tk32[(size_t) i] = (int32_t) tokens[c0 + i];
+            if (!g_window->big_chunk(tk32.data(), k[0], k[1], pos0 + c0, err)) return false;
+            for (int g = 0; g < 2; ++g) {
+                if (k[g] == 0) continue;
+                g_window->big_src(g);
+                if (on_chunk && !on_chunk(nullptr, k[g], pos0 + c0, err)) return false;
+                c0 += k[g];
+            }
         }
     }
     constexpr int64_t kWinPromptChunk = 8;

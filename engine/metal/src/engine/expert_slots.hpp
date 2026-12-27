@@ -25,6 +25,7 @@ public:
     std::vector<int32_t> pair_of;      // the slot's pair (also while its copy is on the way), or -1
     int swaps_max = 8;                 // a token's
     float fade = 0.98f, margin = 2.0f, min_use = 2.0f;
+    void age(int rows) { const float f = std::pow(fade, (float) rows); for (float& u : use_) u *= f; }   // before a group of a prompt
     void use(int pair, float n = 1.0f) { use_[(size_t) pair] += n; }
     void place(int pair, int slot) { pair_of[(size_t) slot] = pair; slot_of[(size_t) pair] = slot; }
     // the copies chosen at the last window have landed

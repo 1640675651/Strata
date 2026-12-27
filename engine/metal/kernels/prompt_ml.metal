@@ -99,6 +99,15 @@ kernel void pb_swiglu(device const float* g [[buffer(0)]], device const float* u
     if (i < n) h[i] = g[i] / (1.0f + exp(-g[i])) * u[i];
 }
 
+// the PLE convolution's history after a group: the last a.z normed rows of its a.x tokens (older ones from the history before it);
+// a = (tokens, width, rows)
+kernel void pb_hist(device const float* h0 [[buffer(0)]], device const float* nw [[buffer(1)]], device float* h1 [[buffer(2)]],
+                    constant uint3& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const uint c = i / a.z, r = i % a.z;
+    if (c >= a.y) return;
+    h1[i] = a.x + r >= a.z ? nw[ulong(a.x + r - a.z) * a.y + c] : h0[c * a.z + r + a.x];
+}
+
 // a token by a simdgroup, 8 a threadgroup: moe.metal's route_tok (softmax, the top k, ties to the lower expert, weights renormalised with a
 // 2^-14 floor).  a = (tokens, experts)
 template <int NL>

@@ -248,6 +248,12 @@ public:
     double run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
                          void (*at_cut)(void*, int), void* user);
 
+    // The same handshake for turns that overlap: cuts and waits ascending, waits[s] >= cuts[s], and any number of later cuts may lie before
+    // waits[s].  The GPU goes on with other work while the host runs its turns, one after another in the order of the cuts.  (The GPU's
+    // signals and the host's have an event each: with one, a later cut's signal would let an earlier wait through.)
+    double run_graph_turns(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
+                           void (*at_cut)(void*, int), void* user);
+
     // WHERE run_graph_seg's WALL TIME GOES, which `gpu` alone cannot say.  The value it returns is
     // `GPUEndTime - GPUStartTime` of the one command buffer, and that span CONTAINS the host's turns: at every
     // cut the GPU signals a shared event and stalls until the host answers, so the returned span is not the time
