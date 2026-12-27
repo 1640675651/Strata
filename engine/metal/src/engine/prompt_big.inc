@@ -8,7 +8,8 @@ struct Window::BigPrompt {
     // What a group keeps while the other one is on the GPU.  Two groups run at once: the GPU works on one while the CPU has the other's
     // experts; every other buffer lives only between a host turn's end and the next one's start.
     struct Group {
-        mtl::Buffer R, emb;                          // the host writes these
+        mtl::Buffer R;                               // the host writes it
+        mtl::Buffer emb, emb1;                       // the PLE rows, in RAM: written while layer 0 runs; and the next chunk's
         mtl::Buffer cx, ci, cw, cy;                  // the hand-over, in RAM
         mtl::Buffer inj[2], ys, sgv;
         mtl::Buffer xq, xqs;                         // the experts' input in 8 bits, for the picks the GPU does
@@ -33,6 +34,16 @@ struct Window::BigPrompt {
     std::vector<int32_t> left;                       // the CPU's picks
     std::vector<std::pair<size_t, const uint8_t*>> cp;
     int64_t xpicks = 0, xall = 0, xcopied = 0;
+    // The PLE rows come from the SSD: a thread of its own reads a chunk's while layer 0 runs, and the next chunk's behind the layers after it.
+    struct Ahead {
+        std::vector<uint32_t> rows;
+        int T[2] = {0, 0};
+        std::shared_future<std::string> got[2];      // the error, empty: none
+        void wait() { for (auto& g : got) if (g.valid()) g.wait(); }
+    } now, nxt;
+    std::vector<int32_t> ntok;                       // the two tokens before the next chunk, and its own
+    int nT[2] = {0, 0};
+    double rows_ms = 0;                              // waiting for them
     CpuGemm cpu;
     int ng = 1;
     const std::vector<int>* layers = nullptr;
@@ -73,7 +84,7 @@ void Window::big_init(int rows) {
     auto H = [&](size_t n) { tot += 4 * n; return cx_->alloc(4 * n); };
     for (auto& g : p.g) {
         g.R = H(MT * HC * N);
-        if (ple_on_) g.emb = H(MT * N);
+        if (ple_on_) { g.emb = cx_->alloc_shared(4 * MT * N); g.emb1 = cx_->alloc_shared(4 * MT * N); tot += 8 * MT * N; }
         g.cx = cx_->alloc_shared(4 * MT * N); g.cy = cx_->alloc_shared(4 * MT * N);
         g.ci = cx_->alloc_shared(4 * MT * TOPK); g.cw = cx_->alloc_shared(4 * MT * TOPK);
         g.inj[0] = V(MT * HC); g.inj[1] = V(MT * HC); g.ys = V(MT * N); g.sgv = V(MT);
@@ -330,6 +341,66 @@ void Window::big_turn(int s) {
             for (int k = 0; k < TOPK; ++k) xs_.use(l * nexp_ + g.ci.as<int32_t>()[t * TOPK + k], f);
     }
     p.cpu_ms += now_ms() - t0;
+    if (l == 0 && ple_on_) {   // the group's next step needs its rows
+        const double t1 = now_ms();
+        p.now.got[s % p.ng].wait();
+        p.rows_ms += now_ms() - t1;
+        if (s % p.ng == p.ng - 1 && p.nT[0] > 0) {
+            std::vector<uint32_t> rows;
+            big_rows_of(p.ntok.data() + 2, p.nT[0] + p.nT[1], p.ntok[0], p.ntok[1], rows);
+            big_read(true, std::move(rows), p.nT[0], p.nT[1]);
+        }
+    }
+}
+
+// The table rows of n tokens that follow the tokens a, b.
+void Window::big_rows_of(const int32_t* tokens, int n, int32_t a, int32_t b, std::vector<uint32_t>& rows) {
+    int32_t prev[2] = {a, b};
+    rows.resize((size_t) n * strata::kernels::PLE_N_HEADS);
+    for (int t = 0; t < n; ++t) {
+        strata::kernels::ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, rows.data() + (size_t) t * strata::kernels::PLE_N_HEADS);
+        prev[0] = prev[1];
+        prev[1] = tokens[t];
+    }
+}
+
+// Start reading a chunk's rows, the first group's first: this chunk's, or the next one's.
+void Window::big_read(bool next, std::vector<uint32_t>&& rows, int T0, int T1) {
+    BigPrompt& p = *bp_;
+    BigPrompt::Ahead& a = next ? p.nxt : p.now;
+    a.rows = std::move(rows);
+    a.T[0] = T0;
+    a.T[1] = T1;
+    a.got[0] = a.got[1] = {};
+    strata::kernels::PleTable* tab = ss_->ple.table;
+    for (int i = 0; i < (T1 > 0 ? 2 : 1); ++i) {
+        const uint32_t* r = a.rows.data() + (size_t) (i * T0) * strata::kernels::PLE_N_HEADS;
+        float* to = (next ? p.g[i].emb1 : p.g[i].emb).as<float>();
+        const size_t n = (size_t) a.T[i];
+        std::shared_future<std::string> before = i ? a.got[0] : std::shared_future<std::string>();
+        a.got[i] = std::async(std::launch::async, [tab, r, to, n, before] {
+            if (before.valid()) before.wait();
+            std::string e;
+            if (!tab->gather_batch(r, n, to, e) && e.empty()) e = "metal prompt: the PLE rows could not be read";
+            return e;
+        }).share();
+    }
+}
+
+// The chunk after the one big_chunk() is about to run (T0 = 0: none), from the two tokens before it on: its rows are read once that one's are in.
+void Window::big_next(const int32_t* tokens, int T0, int T1) {
+    BigPrompt& p = *bp_;
+    p.nT[0] = T0;
+    p.nT[1] = T1;
+    p.ntok.assign(tokens, tokens + (T0 > 0 ? 2 + T0 + T1 : 0));
+}
+
+void Window::big_read_end() {
+    if (!bp_) return;
+    bp_->now.wait();
+    bp_->nxt.wait();
+    bp_->nxt.got[0] = bp_->nxt.got[1] = {};
+    bp_->nT[0] = 0;
 }
 
 // T0 tokens, and T1 (0 = none) after them as a second group, one step behind the first: layer by layer the GPU takes them in turn, and the
@@ -369,18 +440,19 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         for (int i = 0; i < p.ng; ++i) cx_->wrote(p.g[i].R, 0, 4 * (size_t) p.g[i].T * HC * N);
     }
     strata::core::SessionState& ss = *ss_;
+    static const bool opprof = std::getenv("STRATA_METAL_PROMPT_OPPROF") != nullptr;
+    p.rows_ms = 0;
     if (ple_on_) {
-        std::vector<uint32_t> rows((size_t) all * strata::kernels::PLE_N_HEADS);
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < all; ++t) {
-            strata::kernels::ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows.data() + (size_t) t * strata::kernels::PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
+        std::vector<uint32_t> rows;
+        big_rows_of(tokens, all, ss.ple_prev[0], ss.ple_prev[1], rows);
+        p.now.wait();
+        std::swap(p.now, p.nxt);
+        for (auto& g : p.g) std::swap(g.emb, g.emb1);
+        if (!(p.now.got[0].valid() && p.now.T[0] == T0 && p.now.T[1] == std::max(0, T1) && p.now.rows == rows)) {   // not read ahead
+            p.now.wait();
+            big_read(false, std::move(rows), T0, std::max(0, T1));
         }
-        for (int i = 0; i < p.ng; ++i) {
-            if (!ss.ple.table->gather_batch(rows.data() + (size_t) (i * T0) * strata::kernels::PLE_N_HEADS, (size_t) p.g[i].T, p.g[i].emb.as<float>(), err)) return false;
-            cx_->wrote(p.g[i].emb, 0, 4 * (size_t) p.g[i].T * N);
-        }
+        if (opprof) for (int i = 0; i < p.ng; ++i) p.now.got[i].wait();
     }
     const double t1 = now_ms();
     struct Seq { std::vector<mtl::Dispatch> ds; std::vector<int> cuts, waits; std::vector<std::string> name; } seq[2];
@@ -602,7 +674,6 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
     const int nl = std::min<int>(T, NG_HIST);
     if (ple_on_) sp.push_back({&p.normW, 4 * (size_t) (T - nl) * G_HCD, 4 * (size_t) nl * G_HCD});
     for (const auto& x : tail_) sp.push_back({&x, 0, TAIL_B});
-    static const bool opprof = std::getenv("STRATA_METAL_PROMPT_OPPROF") != nullptr;
     static const bool prof = std::getenv("STRATA_METAL_PROFILE") != nullptr;
     static const bool check = std::getenv("STRATA_METAL_EXPERT_CHECK") != nullptr;   // with _PROMPT_OPPROF: the experts against plain floats
     if (opprof) {   // every dispatch on its own: where the GPU's time goes
@@ -637,9 +708,11 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         const double t3 = now_ms();
         pg_ms_ += t3 - t0;
         pg_tok_ += all;
-        if (prof) std::fprintf(stderr, "strata metal prompt: %d + %d tokens at %lld: %.0f ms = %.1f tok/s; input rows %.1f, build %.1f, CPU experts %.1f, waiting for the GPU %.1f, tail %.1f\n",
-                               T0, std::max(0, T1), (long long) start, t3 - t0, 1e3 * all / (t3 - t0), t1 - t0, t2 - t1, p.cpu_ms, tm.spin_ms, tm.wait_ms);
+        if (prof) std::fprintf(stderr, "strata metal prompt: %d + %d tokens at %lld: %.0f ms = %.1f tok/s; input rows %.1f, build %.1f, CPU experts %.1f, waiting for the GPU %.1f, for the SSD %.1f, tail %.1f\n",
+                               T0, std::max(0, T1), (long long) start, t3 - t0, 1e3 * all / (t3 - t0), t1 - t0, t2 - t1, p.cpu_ms, tm.spin_ms, p.rows_ms, tm.wait_ms);
     }
+    if (ple_on_)
+        for (int i = 0; i < p.ng; ++i) if (!p.now.got[i].get().empty()) { err = p.now.got[i].get(); return false; }
     // ---- the window's state after the group
     if (p.xs) {
         std::memcpy(smapx_.ptr, xs_.slot_of.data(), smapx_.bytes);

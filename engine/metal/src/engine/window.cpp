@@ -915,6 +915,10 @@ public:
     void big_turn(int s);
     bool big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std::string& err);
     void big_src(int g);
+    void big_rows_of(const int32_t* tokens, int n, int32_t a, int32_t b, std::vector<uint32_t>& rows);
+    void big_read(bool next, std::vector<uint32_t>&& rows, int T0, int T1);
+    void big_next(const int32_t* tokens, int T0, int T1);
+    void big_read_end();
     bool cpu_moe_open(std::string& err);
     bool upload_dense(std::string& err);
     void at_cut(int s) {
@@ -6918,15 +6922,23 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     if (const int C = !g_window->taps() ? g_window->big_rows() : 0; C > 0) {
         // two groups at once (STRATA_METAL_PROMPT_PAIR=0: one): less than two full ones is halved
         static const bool pair = std::getenv("STRATA_METAL_PROMPT_PAIR") == nullptr || std::atoi(std::getenv("STRATA_METAL_PROMPT_PAIR")) != 0;
-        std::vector<int32_t> tk32(2 * (size_t) C);
-        while (n - c0 >= 16) {
-            const int64_t left = n - c0;
-            int k[2] = {(int) std::min<int64_t>(C, left), 0};
+        const auto split = [&](int64_t left, int* k) {
+            k[0] = left >= 16 ? (int) std::min<int64_t>(C, left) : 0;
+            k[1] = 0;
             if (pair && left >= 32) {
                 if (left < 2 * C) k[0] = (int) std::min<int64_t>(C, left >= 128 ? ((left + 1) / 2 + 63) / 64 * 64 : (left + 1) / 2);
                 k[1] = (int) std::min<int64_t>(C, left - k[0]);
             }
-            for (int i = 0; i < k[0] + k[1]; ++i) tk32[(size_t) i] = (int32_t) tokens[c0 + i];
+        };
+        struct End { ~End() { g_window->big_read_end(); } } end;   // no read is left under way, whichever way this ends
+        std::vector<int32_t> tk32(4 * (size_t) C);
+        while (n - c0 >= 16) {
+            int k[2], m[2];
+            split(n - c0, k);
+            const int64_t now = k[0] + k[1];
+            split(n - c0 - now, m);
+            for (int64_t i = 0; i < now + m[0] + m[1]; ++i) tk32[(size_t) i] = (int32_t) tokens[c0 + i];
+            g_window->big_next(tk32.data() + now - 2, m[0], m[1]);
             if (!g_window->big_chunk(tk32.data(), k[0], k[1], pos0 + c0, err)) return false;
             for (int g = 0; g < 2; ++g) {
                 if (k[g] == 0) continue;
