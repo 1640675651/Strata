@@ -86,152 +86,179 @@ kernel void ml(device const char* w0 [[buffer(0)]], device const float4* x0 [[bu
 // counts them): add instead.
 static inline uint DOT(uint a, uint b, uint c) { return (a & b) | c; }
 struct MlDotArgs { int K, rows, cols, row_bytes, ldy; uint zero; };
-// a threadgroup of 64: 32 rows by 64 columns, 64 weights of each at a time; a thread adds up 4 rows by 8 columns.  x0, xs: pb_q8's codes
-// and scales.  K: a multiple of 64
-kernel void ml_q8p_dot(device const char* w0 [[buffer(0)]], device const uint4* x0 [[buffer(1)]], device float* y0 [[buffer(2)]],
-                       constant MlDotArgs& a [[buffer(3)]], device const float* xs [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+// The columns' codes and scales lie side by side in groups of 8 (pb_q8): x[c / 8][16 values][c % 8], xs[c / 8][32 values][c % 8].
+struct X8 { uint4 v[8]; };
+struct S8 { float v[8]; };
+struct F8 { float2 v[8]; };
+// a threadgroup of 128: 64 rows by 32 columns, 128 weights of each row at a time through threadgroup memory.  A simdgroup has 8 of the columns, read
+// through `constant` as scalars (simd_broadcast_first makes their index one), and each of its lanes two rows: nothing is added up across lanes, and
+// a value loaded once serves 64 rows.  Radeon Pro 5500M: 4.1 T multiply-adds a second (2048 x 8192 by 512), 2.3 with both sides in threadgroup
+// memory; the instruction alone 8.7.  Indices that are sums of disjoint bits would become v_and_or_b32: `+ a.zero` keeps them additions.
+// K: a multiple of 128.  grid (ceil(cols / 32), ceil(rows / 64), slices)
+kernel void ml_q8p_dot(device const char* w0 [[buffer(0)]], constant X8* x0 [[buffer(1)]], device float* y0 [[buffer(2)]],
+                       constant MlDotArgs& a [[buffer(3)]], constant S8* xs [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
                        uint3 ng [[threadgroups_per_grid]], ushort t [[thread_index_in_threadgroup]]) {
-    enum { TR = 4, TC = 8, RR = 32, CC = 64 };
-    threadgroup uint4 lw[RR * 4], lx[CC * 4];
-    const int r0 = int(tg.x) * RR, c0 = int(tg.y) * CC, nb = a.K / 32, nr = nb / 2;
-    const int b0 = nr * int(tg.z) / int(ng.z) * 2, b1 = nr * int(tg.z + 1) / int(ng.z) * 2;
-    device const char* w = w0 + r0 * a.row_bytes;
-    const int nrow = min(a.rows - r0, int(RR)), ncol = min(a.cols - c0, int(CC));
-    const short tr = (t % 8) * TR, tc = (t / 8) * TC;
-    float s[TC][TR];
-    for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) s[c][r] = 0.0f;
-    for (int b = b0; b < b1; b += 2) {
+    enum { TR = 2, TC = 8, RR = 64, RB = 4, H = 8 };
+    threadgroup uint4 lw[H * RR];
+    const ushort lane = t & 31;
+    const uint cg = simd_broadcast_first(tg.x * 4 + t / 32), nb = uint(a.K) / 32, nr = nb / RB;
+    const uint b0 = nr * tg.z / ng.z * RB, b1 = nr * (tg.z + 1) / ng.z * RB;
+    const uint r0 = tg.y * RR, last = uint(a.rows) - 1;
+    const uint cgx = min(cg, (uint(a.cols) - 1) / TC);
+    constant X8* x = x0 + cgx * nb * 2;
+    constant S8* xd = xs + cgx * nb;
+    float s[TR][TC];
+    for (short r = 0; r < TR; ++r) for (short c = 0; c < TC; ++c) s[r][c] = 0.0f;
+    for (uint b = b0; b < b1; b += RB) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = t; i < RR * 4; i += 64) lw[i] = ((device const uint4*) (w + min(i / 4, nrow - 1) * a.row_bytes))[b * 2 + i % 4];
-        for (int i = t; i < CC * 4; i += 64) lx[i] = x0[(c0 + min(i / 4, ncol - 1)) * (a.K / 16) + b * 2 + i % 4];
-        float dw[TR][2], dx[TC][2];
-        for (short r = 0; r < TR; ++r) for (short k = 0; k < 2; ++k) dw[r][k] = float(((device const half*) (w + min(int(tr + r), nrow - 1) * a.row_bytes + a.K))[b + k]);
-        for (short c = 0; c < TC; ++c) for (short k = 0; k < 2; ++k) dx[c][k] = xs[(c0 + min(int(tc + c), ncol - 1)) * nb + b + k];
+        for (ushort i = 0; i < 4; ++i) {   // a row's 128 bytes by 8 threads side by side
+            const ushort n = t + i * 128, r = n / H, h = n % H;
+            lw[(h * TR + (r % TR + a.zero)) * 32 + (r / TR + a.zero)] = ((device const uint4*) (w0 + min(r0 + r, last) * uint(a.row_bytes)))[b * 2 + h];
+        }
+        half4 dw[TR];
+        for (short r = 0; r < TR; ++r) dw[r] = ((device const half4*) (w0 + min(r0 + lane * TR + r, last) * uint(a.row_bytes) + a.K))[b / 4];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (short k = 0; k < 2; ++k) {
-            uint p[TC][TR];
-            for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[c][r] = a.zero;
-            for (short j = 0; j < 2; ++j) {
-                uint4 v[TR], u[TC];
-                for (short r = 0; r < TR; ++r) v[r] = lw[(tr + r) * 4 + k * 2 + j];
-                for (short c = 0; c < TC; ++c) u[c] = lx[(tc + c) * 4 + k * 2 + j];
-                for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[c][r] = DOT(v[r][q], u[c][q], p[c][r]);
+        for (short k = 0; k < RB; ++k) {
+            uint p[TR][TC];
+            for (short r = 0; r < TR; ++r) for (short c = 0; c < TC; ++c) p[r][c] = a.zero;
+            const X8 u0 = x[(b + k) * 2], u1 = x[(b + k) * 2 + 1];
+            const S8 dx = xd[b + k];
+            uint4 v0[TR], v1[TR];
+            for (short r = 0; r < TR; ++r) { v0[r] = lw[(k * 2 * TR + r) * 32 + lane]; v1[r] = lw[((k * 2 + 1) * TR + r) * 32 + lane]; }
+            for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v0[r][q], u0.v[c][q], p[r][c]);
+            for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v1[r][q], u1.v[c][q], p[r][c]);
+            for (short r = 0; r < TR; ++r) {
+                const float d = float(dw[r][k]);
+                for (short c = 0; c < TC; ++c) s[r][c] = fma(float(int(p[r][c])) * d, dx.v[c], s[r][c]);
             }
-            for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) s[c][r] = fma(float(int(p[c][r])) * dw[r][k], dx[c][k], s[c][r]);
         }
     }
     device float* y = y0 + tg.z * uint(a.cols) * uint(a.ldy);
-    for (short c = 0; c < TC && c0 + tc + c < a.cols; ++c)
-        for (short r = 0; r < TR && r0 + tr + r < a.rows; ++r) y[(c0 + tc + c) * a.ldy + r0 + tr + r] = s[c][r];
+    for (short r = 0; r < TR; ++r) if (r0 + lane * TR + r <= last)
+        for (short c = 0; c < TC; ++c) if (cg * TC + c < uint(a.cols)) y[(cg * TC + c) * uint(a.ldy) + r0 + lane * TR + r] = s[r][c];
 }
-// n blocks of 32 floats: 8-bit codes, and the block's scale (the largest value is 127), as the CPU quantises activations
-kernel void pb_q8(device const float4* x [[buffer(0)]], device uint4* q [[buffer(1)]], device float* s [[buffer(2)]], constant uint& n [[buffer(3)]],
+// a.x blocks of 32 floats, a.y a column: 8-bit codes, and the block's scale (the largest value is 127), as the CPU quantises activations; laid
+// out as ml_q8p_dot reads them
+kernel void pb_q8(device const float4* x [[buffer(0)]], device uint4* q [[buffer(1)]], device float* s [[buffer(2)]], constant uint2& a [[buffer(3)]],
                   uint i [[thread_position_in_grid]]) {
-    if (i >= n) return;
+    if (i >= a.x) return;
     float4 v[8];
     float4 m = 0.0f;
     for (short j = 0; j < 8; ++j) { v[j] = x[i * 8 + j]; m = max(m, fabs(v[j])); }
     const float mx = max(max(m.x, m.y), max(m.z, m.w)), inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    const uint c = i / a.y, at = (c / 8 * a.y + i % a.y) * 8 + c % 8;
     for (short h = 0; h < 2; ++h) {
-        uint4 c;
-        for (short j = 0; j < 4; ++j) c[j] = as_type<uint>(char4(rint(v[h * 4 + j] * inv)));
-        q[i * 2 + h] = c;
+        uint4 z;
+        for (short j = 0; j < 4; ++j) z[j] = as_type<uint>(char4(rint(v[h * 4 + j] * inv)));
+        q[(at / 8 * 2 + h) * 8 + at % 8] = z;
     }
-    s[i] = mx / 127.0f;
+    s[at] = mx / 127.0f;
 }
-// ---- routed experts (Q4_K as in the file: 144 bytes per 256 weights) for the tokens that picked them, beside the CPU's.  A tile is up to 64
-// picks of one expert: where its gate, up and down lie in the slots (in 16 bytes) and its first pick.
+// ---- routed experts (Q4_K as in the file: 144 bytes per 256 weights) for the tokens that picked them, beside the CPU's.  A tile is up to 32
+// picks of one expert: where its gate, up and down lie in the slots (in 16 bytes) and its first pick, a multiple of 8.
 struct XTile { uint off[3]; uint first, n; };
 struct XArgs { int K, rows, row_bytes, down, zstride; uint zero; };
-// x0, xs: codes and (scale, scale * sum of the codes) of every 32 values: of the tokens (gate and up, grid z = 2), or of the picks (down).
-// grid (rows / 32, tiles, z), 64 threads: 32 rows by 64 picks
-kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], device const uint4* x0 [[buffer(1)]], device const float2* xs [[buffer(2)]],
-                      device float* y0 [[buffer(3)]], constant XArgs& a [[buffer(4)]], device const XTile* tiles [[buffer(5)]],
-                      device const int* tok [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
-                      ushort t [[thread_index_in_threadgroup]]) {
-    enum { TR = 4, TC = 8, RR = 32, CC = 64 };
-    threadgroup uint4 lw[RR * 4], lx[CC * 4];
-    const uint first = tiles[tg.y].first;
-    const int nc = int(tiles[tg.y].n);
-    const ulong at = ulong(tiles[tg.y].off[a.down ? 2 : tg.z]) * 16 + tg.x * RR * uint(a.row_bytes);
-    device const uchar* w = W + at;
-    const short tr = (t % 8) * TR, tc = (t / 8) * TC;
-    int xi[4], ci[TC];   // the rows of x0 this thread loads, and those of its picks
-    for (short i = 0; i < 4; ++i) { const int e = int(first) + min((int(t) + i * 64) / 4, nc - 1); xi[i] = a.down ? e : tok[e]; }
-    for (short c = 0; c < TC; ++c) { const int e = int(first) + min(int(tc + c), nc - 1); ci[c] = a.down ? e : tok[e]; }
-    float s[TC][TR];
-    for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) s[c][r] = 0.0f;
-    for (int B = 0; B < a.K / 256; ++B) {
-        float dd[TR], dm[TR];
-        uint3 hd[TR];           // the 8 blocks' 6-bit scales and minima: x, y: four each, their top bits those of blocks 4 .. 7; z: the low 4 bits of these
-        for (short r = 0; r < TR; ++r) {
-            const uint4 h = *(device const uint4*) (w + (tr + r) * a.row_bytes + B * 144);
-            const half2 d = as_type<half2>(h.x);
-            dd[r] = float(d.x); dm[r] = float(d.y);
-            hd[r] = h.yzw;
-        }
-        for (short q = 0; q < 4; ++q) {   // 64 weights: the low halves of 32 bytes, then the high ones
+// x0, xs: codes and (scale, scale * sum of the codes) of every 32 values of the picks, in groups of 8 as for ml_q8p_dot (pb_xq, pb_xh).
+// As ml_q8p_dot: 64 rows by 32 picks, 128 weights a round, and the blocks' scales and minima through threadgroup memory too.
+// grid (rows / 64, tiles, z = 2: gate and up), 128 threads
+kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], constant X8* x0 [[buffer(1)]], constant F8* xs [[buffer(2)]],
+                     device float* y0 [[buffer(3)]], constant XArgs& a [[buffer(4)]], constant XTile* tiles [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    enum { TR = 2, TC = 8, RR = 64 };
+    threadgroup uint4 lw[RR * 8];
+    threadgroup float2 lf[RR * 4];      // the scales and minima of the round's 4 blocks
+    const ushort lane = t & 31;
+    const uint sg = simd_broadcast_first(uint(t / 32));
+    const uint first = tiles[tg.y].first, nc = tiles[tg.y].n;
+    device const uchar* w = W + ulong(tiles[tg.y].off[a.down ? 2 : tg.z]) * 16 + tg.x * RR * uint(a.row_bytes);
+    const uint g8 = first / 8 + min(sg, (nc - 1) / 8), nb = uint(a.K) / 32;
+    constant X8* x = x0 + g8 * (nb * 2);
+    constant F8* xd = xs + g8 * nb;
+    float s[TR][TC];
+    for (short r = 0; r < TR; ++r) for (short c = 0; c < TC; ++c) s[r][c] = 0.0f;
+    for (uint B = 0; B < uint(a.K) / 256; ++B) {
+        for (uint H = 0; H < 2; ++H) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            {
-                const uint4 v = *(device const uint4*) (w + (t / 2) * a.row_bytes + B * 144 + 16 + q * 32 + (t % 2) * 16);
-                lw[(t / 2) * 4 + t % 2] = v & 0x0f0f0f0fu;
-                lw[(t / 2) * 4 + 2 + t % 2] = (v >> 4) & 0x0f0f0f0fu;
+            for (ushort i = 0; i < 2; ++i) {
+                const uint n = uint(t) + i * 128, r = n / 4 + a.zero, h = n % 4 + a.zero;   // 16 bytes of a row
+                device const uint4* q = (device const uint4*) (w + r * uint(a.row_bytes) + B * 144);
+                const uint4 hd = q[0], v = q[1 + H * 4 + h];
+                const half2 d = as_type<half2>(hd.x);
+                const uint3 g = hd.yzw >> uint(h * 8);
+                const float f = float(d.x) * (H == 0 ? float(g.x & 63) : fma(float((g.x >> 6) & 3), 16.0f, float(g.z & 15)));
+                const float m = float(d.y) * (H == 0 ? float(g.y & 63) : fma(float((g.y >> 6) & 3), 16.0f, float((g.z >> 4) & 15)));
+                lf[((h + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = float2(f, -m);
+                const ushort j = (h / 2) * 4 + h % 2;                  // the low halves are weights 0 .. 31, the high ones 32 .. 63
+                lw[((j + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = v & 0x0f0f0f0fu;
+                lw[((j + 2 + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = (v >> 4) & 0x0f0f0f0fu;
             }
-            for (short i = 0; i < 4; ++i) lx[t + i * 64] = x0[xi[i] * (a.K / 16) + B * 16 + q * 4 + t % 4];
-            float2 dx[TC][2];
-            for (short c = 0; c < TC; ++c) for (short k = 0; k < 2; ++k) dx[c][k] = xs[ci[c] * (a.K / 32) + B * 8 + q * 2 + k];
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            // (no shortcut for the threads without picks: on a Radeon Pro 5500M leaving the round early gives wrong sums for the others)
-            for (short k = 0; k < 2; ++k) {
-                uint p[TC][TR];
-                for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[c][r] = a.zero;
-                for (short j = 0; j < 2; ++j) {
-                    uint4 v[TR], u[TC];
-                    for (short r = 0; r < TR; ++r) v[r] = lw[(tr + r) * 4 + k * 2 + j];
-                    for (short c = 0; c < TC; ++c) u[c] = lx[(tc + c) * 4 + k * 2 + j];
-                    for (short i = 0; i < 4; ++i) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[c][r] = DOT(v[r][i], u[c][i], p[c][r]);
-                }
-                const short b = q * 2 + k, sh = (b & 3) * 8;
+            for (uint k = 0; k < 4; ++k) {
+                uint p[TR][TC];
+                for (short r = 0; r < TR; ++r) for (short c = 0; c < TC; ++c) p[r][c] = a.zero;
+                const uint bb = B * 8 + H * 4 + k;
+                const X8 u0 = x[bb * 2], u1 = x[bb * 2 + 1];
+                const F8 dx = xd[bb];
+                uint4 v0[TR], v1[TR];
+                for (short r = 0; r < TR; ++r) { v0[r] = lw[(k * 2 * 2 + r) * 32 + lane]; v1[r] = lw[((k * 2 + 1) * 2 + r) * 32 + lane]; }
+                for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v0[r][q], u0.v[c][q], p[r][c]);
+                for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v1[r][q], u1.v[c][q], p[r][c]);
                 for (short r = 0; r < TR; ++r) {
-                    const uint3 h = hd[r] >> uint(sh);
-                    const float f = dd[r] * (b < 4 ? float(h.x & 63) : fma(float((h.x >> 6) & 3), 16.0f, float(h.z & 15)));
-                    const float m = dm[r] * (b < 4 ? float(h.y & 63) : fma(float((h.y >> 6) & 3), 16.0f, float((h.z >> 4) & 15)));
-                    for (short c = 0; c < TC; ++c) s[c][r] = fma(fma(float(int(p[c][r])), f, 0.0f), dx[c][k].x, fma(-m, dx[c][k].y, s[c][r]));
+                    const float2 f = lf[(k * 2 + r) * 32 + lane];
+                    for (short c = 0; c < TC; ++c) s[r][c] = fma(float(int(p[r][c])) * f.x, dx.v[c].x, fma(f.y, dx.v[c].y, s[r][c]));
                 }
             }
         }
     }
     device float* y = y0 + tg.z * uint(a.zstride);
-    for (short c = 0; c < TC && tc + c < nc; ++c)
-        for (short r = 0; r < TR; ++r) y[(first + uint(tc + c)) * uint(a.rows) + tg.x * RR + uint(tr + r)] = s[c][r];
+    for (short c = 0; c < TC; ++c) if (sg * TC + c < nc)
+        for (short r = 0; r < TR; ++r) y[(first + sg * TC + c) * uint(a.rows) + tg.x * RR + (lane + a.zero) * TR + r] = s[r][c];
 }
-static inline void pb_codes(thread float4* v, device uint4* q, device float2* s) {
+// 32 values: codes, and (scale, scale * their sum)
+static inline float2 pb_codes(thread float4* v, thread uint4* w) {
     float4 m = 0.0f;
     for (short j = 0; j < 8; ++j) m = max(m, fabs(v[j]));
     const float mx = max(max(m.x, m.y), max(m.z, m.w)), inv = mx > 0.0f ? 127.0f / mx : 0.0f;
     float4 sum = 0.0f;
-    for (short h = 0; h < 2; ++h) {
-        uint4 c;
-        for (short j = 0; j < 4; ++j) { const float4 z = rint(v[h * 4 + j] * inv); sum += z; c[j] = as_type<uint>(char4(z)); }
-        q[h] = c;
-    }
+    for (short h = 0; h < 2; ++h)
+        for (short j = 0; j < 4; ++j) { const float4 z = rint(v[h * 4 + j] * inv); sum += z; w[h][j] = as_type<uint>(char4(z)); }
     const float d = mx / 127.0f;
-    s[0] = float2(d, d * (sum.x + sum.y + sum.z + sum.w));
+    return float2(d, d * (sum.x + sum.y + sum.z + sum.w));
 }
-// n blocks of 32: the experts' input; and h = silu(gate) * up of the picks (y: all gates, then all ups at zstride)
+// block b of nb of column c, into the groups of 8 columns
+static inline void pb_put(device uint4* q, device float2* s, uint c, uint b, uint nb, uint4 w0, uint4 w1, float2 d) {
+    const uint at = c / 8 * nb + b, l = c % 8;
+    q[at * 16 + l] = w0;
+    q[at * 16 + 8 + l] = w1;
+    s[at * 8 + l] = d;
+}
+// the experts' input, n blocks of 32 token after token; its columns for the picks (tok: their tokens; a.x = blocks a column, cnt[0] = blocks); and
+// h = silu(gate) * up of the picks (y: all gates, then all ups at a.y)
 kernel void pb_q8s(device const float4* x [[buffer(0)]], device uint4* q [[buffer(1)]], device float2* s [[buffer(2)]], constant uint& n [[buffer(3)]],
                    uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
     float4 v[8];
+    uint4 w[2];
     for (short j = 0; j < 8; ++j) v[j] = x[i * 8 + j];
-    pb_codes(v, q + i * 2, s + i);
+    s[i] = pb_codes(v, w);
+    q[i * 2] = w[0];
+    q[i * 2 + 1] = w[1];
 }
-kernel void pb_xh(device const float4* y [[buffer(0)]], device uint4* q [[buffer(1)]], device float2* s [[buffer(2)]], constant uint& zstride [[buffer(3)]],
+kernel void pb_xq(device const uint4* q0 [[buffer(0)]], device const float2* s0 [[buffer(1)]], device uint4* q [[buffer(2)]], device float2* s [[buffer(3)]],
+                  constant uint2& a [[buffer(4)]], device const uint* cnt [[buffer(5)]], device const int* tok [[buffer(6)]],
+                  uint i [[thread_position_in_grid]]) {
+    if (i >= cnt[0]) return;
+    const uint c = i / a.x, b = i % a.x, from = uint(tok[c]) * a.x + b;
+    pb_put(q, s, c, b, a.x, q0[from * 2], q0[from * 2 + 1], s0[from]);
+}
+kernel void pb_xh(device const float4* y [[buffer(0)]], device uint4* q [[buffer(1)]], device float2* s [[buffer(2)]], constant uint2& a [[buffer(3)]],
                   device const uint* cnt [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= cnt[0]) return;
     float4 v[8];
-    for (short j = 0; j < 8; ++j) { const float4 g = y[i * 8 + j]; v[j] = g / (1.0f + exp(-g)) * y[zstride / 4 + i * 8 + j]; }
-    pb_codes(v, q + i * 2, s + i);
+    for (short j = 0; j < 8; ++j) { const float4 g = y[i * 8 + j]; v[j] = g / (1.0f + exp(-g)) * y[a.y / 4 + i * 8 + j]; }
+    uint4 w[2];
+    const float2 d = pb_codes(v, w);
+    pb_put(q, s, i / a.x, i % a.x, a.x, w[0], w[1], d);
 }
 // parts of a.x * 64 bytes from RAM into the slots, dst in 16 bytes; grid (a.x / 256, parts), 256 threads
 kernel void pb_copy(device const uint4* src [[buffer(0)]], device uint4* slots [[buffer(1)]], device const uint* dst [[buffer(2)]],

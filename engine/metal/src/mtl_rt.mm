@@ -968,6 +968,8 @@ bool Context::pipeline_dot(int lib, const std::string& fn, int count, Pipeline& 
             std::memcpy(&a, w + i, 4);
             std::memcpy(&b, w + i + 4, 4);
             if ((a >> 16) != 0xd771u) continue;                    // VOP3A v_and_or_b32
+            const auto fixed = [](uint32_t x) { return x >= 128 && x < 256; };
+            if (fixed(b & 511u) || fixed(b >> 9 & 511u)) continue; // a constant operand: a mask of the compiler's own, it stays
             if ((a & 0xff00u) || (b >> 27)) { ++odd; continue; }   // modifiers: not one of ours
             a = 0xcc964000u | (a & 0xffu);                         // VOP3P v_dot4_i32_i8, op_sel_hi = 1,1,1
             b |= 0x18000000u;

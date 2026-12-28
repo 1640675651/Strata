@@ -12,7 +12,7 @@ struct Window::BigPrompt {
         mtl::Buffer emb, emb1;                       // the PLE rows, in RAM: written while layer 0 runs; and the next chunk's
         mtl::Buffer cx, ci, cw, cy;                  // the hand-over, in RAM
         mtl::Buffer inj[2], ys, sgv;
-        mtl::Buffer xq, xqs;                         // the experts' input in 8 bits, for the picks the GPU does
+        mtl::Buffer xq, xqs;                         // the experts' input in 8 bits, token after token, for the picks the GPU does
         mtl::Buffer xt, xtok, xmap, xg, xcp, xst;    // written by the host's turn, in RAM: tiles, the picks' tokens, the picks' rows, the grids, the copies and their weights
         int T = 0;
     } g[2];
@@ -102,17 +102,17 @@ void Window::big_init(int rows) {
     p.dp4a = !packed_.empty() && cx_->pipeline_dot(p.lib, "ml_q8p_dot", 512, p.dot, why) && big_dot_check(why);
     if (p.dp4a) {
         pkey_of_[&p.dot] = "pb:ml_q8p_dot";
-        p.xq = V(MT * HC * N / 4);
-        p.xqs = V(MT * HC * N / 32);
+        p.xq = V((MT + 7) / 8 * 8 * HC * N / 4);
+        p.xqs = V((MT + 7) / 8 * 8 * HC * N / 32);
     }
     const size_t gb = cm_.gu_bytes(), db = cm_.down_bytes();
     const char* xe = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // copies a turn, fewest picks (held, copied); 0,0,0: all on the CPU
     if (xe) std::sscanf(xe, "%d,%d,%d", &p.xup, &p.xmin, &p.xumin);
     p.xup = std::clamp(p.xup, 0, 16);
-    p.xcap = HC * rows;
+    p.xcap = HC * rows / 8 * 8;
     std::string wx;
     if (p.dp4a && p.xmin > 0 && gb == db && gb % 16384 == 0 && T("blk.0.ffn_gate_exps.weight").type == ref::Q4_K && T("blk.0.ffn_down_exps.weight").type == ref::Q4_K &&
-        3 * NFF <= N && NFF % 256 == 0 && N % 256 == 0 && cx_->pipeline_dot(p.lib, "ml_q4_dot", 512, p.q4, wx) && big_q4_check(wx)) {
+        4 * NFF <= N && NFF % 256 == 0 && N % 256 == 0 && cx_->pipeline_dot(p.lib, "ml_q4_dot", 512, p.q4, wx) && big_q4_check(wx)) {
         p.xs = true;
         p.xpart = gb;
         pkey_of_[&p.q4] = "pb:ml_q4_dot";
@@ -121,7 +121,7 @@ void Window::big_init(int rows) {
         const auto S = [&](size_t n) { tot += n; return cx_->alloc_shared(n); };
         for (auto& g : p.g) {
             g.xq = V(MT * N / 4); g.xqs = V(MT * N / 16);
-            g.xt = S(20 * (size_t) (p.xcap / 64 + nexp_)); g.xtok = S(4 * (size_t) p.xcap); g.xmap = S(4 * MT * TOPK); g.xg = S(64);
+            g.xt = S(20 * (size_t) (p.xcap / 32 + nexp_)); g.xtok = S(4 * (size_t) p.xcap); g.xmap = S(4 * MT * TOPK); g.xg = S(80);
             g.xcp = S(12 * (size_t) std::max(1, p.xup)); g.xst = S(3 * gb * (size_t) std::max(1, p.xup));
         }
     }
@@ -132,24 +132,27 @@ void Window::big_init(int rows) {
 
 // the rewritten kernel on a small matrix, against the CPU: rows and columns that do not fill the last threadgroup, sliced and not
 bool Window::big_dot_check(std::string& why) {
-    const int K = 512, R = 71, C = 77, nb = K / 32, rb = K + 2 * nb;
-    mtl::Buffer w = cx_->alloc_shared((size_t) rb * R), q = cx_->alloc_shared((size_t) K * C), xs = cx_->alloc_shared(4 * (size_t) nb * C), y = cx_->alloc_shared(4 * (size_t) R * C * 2);
+    const int K = 512, R = 71, C = 77, CG = 80, nb = K / 32, rb = K + 2 * nb;
+    mtl::Buffer w = cx_->alloc_shared((size_t) rb * R), q = cx_->alloc_shared((size_t) K * CG), xs = cx_->alloc_shared(4 * (size_t) nb * CG), y = cx_->alloc_shared(4 * (size_t) R * C * 2);
     uint32_t z = 12345;
     const auto rnd = [&] { z = z * 1664525u + 1013904223u; return (int) (z >> 12); };
     for (int r = 0; r < R; ++r) {
         for (int k = 0; k < K; ++k) w.as<int8_t>()[r * rb + k] = (int8_t) (rnd() % 255 - 127);
         for (int b = 0; b < nb; ++b) ((uint16_t*) (w.as<uint8_t>() + r * rb + K))[b] = (uint16_t) (0x3c00 + rnd() % 1024);   // halves in 1 .. 2
     }
-    for (int i = 0; i < K * C; ++i) q.as<int8_t>()[i] = (int8_t) (rnd() % 255 - 127);
-    for (int i = 0; i < nb * C; ++i) xs.as<float>()[i] = 1.0f + (float) (rnd() % 1000) / 1000.0f;
+    for (int i = 0; i < K * CG; ++i) q.as<int8_t>()[i] = (int8_t) (rnd() % 255 - 127);
+    for (int i = 0; i < nb * CG; ++i) xs.as<float>()[i] = 1.0f + (float) (rnd() % 1000) / 1000.0f;
+    // value k of column c, and its block's scale: the columns in groups of 8, 16 values of each side by side
+    const auto qv = [&](int c, int k) { return (int) q.as<int8_t>()[((c / 8 * (K / 16) + k / 16) * 8 + c % 8) * 16 + k % 16]; };
+    const auto sv = [&](int c, int b) { return (double) xs.as<float>()[(c / 8 * nb + b) * 8 + c % 8]; };
     struct { int K, rows, cols, row_bytes, ldy; uint32_t zero; } a{K, R, C, rb, R, 0};
     for (uint32_t sl = 1; sl <= 2; ++sl) {
         std::memset(y.ptr, 0x7f, 4 * (size_t) R * C * 2);
         mtl::Dispatch d;
         d.p = &bp_->dot;
         d.args = {mtl::Arg::B(w), mtl::Arg::B(q), mtl::Arg::B(y), mtl::Arg::V(a), mtl::Arg::B(xs)};
-        d.grid[0] = (uint32_t) (R + 31) / 32; d.grid[1] = (uint32_t) (C + 63) / 64; d.grid[2] = sl;
-        d.tg[0] = 64;
+        d.grid[0] = (uint32_t) (C + 31) / 32; d.grid[1] = (uint32_t) (R + 63) / 64; d.grid[2] = sl;
+        d.tg[0] = 128;
         mtl::require_fit(d, "dot check");
         cx_->run_graph({d});
         for (int c = 0; c < C; ++c)
@@ -157,8 +160,8 @@ bool Window::big_dot_check(std::string& why) {
                 double want = 0, mag = 0, got = 0;
                 for (int b = 0; b < nb; ++b) {
                     int v = 0;
-                    for (int k = 0; k < 32; ++k) v += w.as<int8_t>()[r * rb + b * 32 + k] * q.as<int8_t>()[c * K + b * 32 + k];
-                    const double x = v * (1.0 + (((const uint16_t*) (w.as<uint8_t>() + r * rb + K))[b] - 0x3c00) / 1024.0) * xs.as<float>()[c * nb + b];
+                    for (int k = 0; k < 32; ++k) v += w.as<int8_t>()[r * rb + b * 32 + k] * qv(c, b * 32 + k);
+                    const double x = v * (1.0 + (((const uint16_t*) (w.as<uint8_t>() + r * rb + K))[b] - 0x3c00) / 1024.0) * sv(c, b);
                     want += x; mag += std::fabs(x);
                 }
                 for (uint32_t s = 0; s < sl; ++s) got += y.as<float>()[(size_t) s * R * C + (size_t) c * R + r];
@@ -168,11 +171,11 @@ bool Window::big_dot_check(std::string& why) {
     return true;
 }
 
-// the same for the experts' kernel: a full tile, one with a few picks and one with more than half of them
+// the same for the experts' kernel: a full tile and two that are not
 bool Window::big_q4_check(std::string& why) {
-    const int K = 512, R = 64, rb = K / 256 * 144, NT = 40, n[3] = {64, 9, 41}, P = 64 + 9 + 41;
+    const int K = 512, R = 128, rb = K / 256 * 144, n[3] = {32, 9, 21}, NT = 32 + 16 + 24, P = NT;   // (the picks of a tile start at a multiple of 8)
     mtl::Buffer w = cx_->alloc_shared((size_t) rb * R * 3), x = cx_->alloc_shared((size_t) K * NT), xs = cx_->alloc_shared(8 * (size_t) K / 32 * NT),
-                y = cx_->alloc_shared(4 * (size_t) R * P), tl = cx_->alloc_shared(20 * 3), tok = cx_->alloc_shared(4 * P);
+                y = cx_->alloc_shared(4 * (size_t) R * P), tl = cx_->alloc_shared(20 * 3);
     uint32_t z = 54321;
     const auto rnd = [&] { z = z * 1664525u + 1013904223u; return (int) (z >> 12); };
     for (size_t i = 0; i < (size_t) rb * R * 3; ++i) w.as<uint8_t>()[i] = (uint8_t) rnd();
@@ -181,25 +184,25 @@ bool Window::big_q4_check(std::string& why) {
     for (int b = 0; b < K / 32 * NT; ++b) {
         const float d = 1.0f + (float) (rnd() % 1000) / 1000.0f;
         int sum = 0;
-        for (int k = 0; k < 32; ++k) { const int v = rnd() % 255 - 127; x.as<int8_t>()[b * 32 + k] = (int8_t) v; xf[(size_t) b * 32 + k] = d * v; sum += v; }
-        xs.as<float>()[2 * b] = d; xs.as<float>()[2 * b + 1] = d * sum;
+        const int c = b / (K / 32), at = (c / 8 * (K / 32) + b % (K / 32)) * 8 + c % 8;   // the columns in groups of 8
+        for (int k = 0; k < 32; ++k) { const int v = rnd() % 255 - 127; x.as<int8_t>()[((at / 8 * 2 + k / 16) * 8 + at % 8) * 16 + k % 16] = (int8_t) v; xf[(size_t) b * 32 + k] = d * v; sum += v; }
+        xs.as<float>()[2 * at] = d; xs.as<float>()[2 * at + 1] = d * sum;
     }
     struct Tile { uint32_t off[3], first, n; };
-    for (int i = 0, at = 0; i < 3; at += n[i++]) { const uint32_t o = (uint32_t) (rb * R * i / 16); tl.as<Tile>()[i] = {{o, o, o}, (uint32_t) at, (uint32_t) n[i]}; }
-    for (int i = 0; i < P; ++i) tok.as<int32_t>()[i] = rnd() % NT;
+    for (int i = 0, at = 0; i < 3; at += (n[i++] + 7) / 8 * 8) { const uint32_t o = (uint32_t) (rb * R * i / 16); tl.as<Tile>()[i] = {{o, o, o}, (uint32_t) at, (uint32_t) n[i]}; }
     struct { int K, rows, row_bytes, down, zstride; uint32_t zero; } a{K, R, rb, 0, 0, 0};
     mtl::Dispatch d;
     d.p = &bp_->q4;
-    d.args = {mtl::Arg::B(w), mtl::Arg::B(x), mtl::Arg::B(xs), mtl::Arg::B(y), mtl::Arg::V(a), mtl::Arg::B(tl), mtl::Arg::B(tok)};
-    d.grid[0] = (uint32_t) R / 32; d.grid[1] = 3;
-    d.tg[0] = 64;
+    d.args = {mtl::Arg::B(w), mtl::Arg::B(x), mtl::Arg::B(xs), mtl::Arg::B(y), mtl::Arg::V(a), mtl::Arg::B(tl)};
+    d.grid[0] = (uint32_t) R / 64; d.grid[1] = 3;
+    d.tg[0] = 128;
     mtl::require_fit(d, "expert check");
     cx_->run_graph({d});
-    for (int i = 0, at = 0; i < 3; at += n[i++])
+    for (int i = 0, at = 0; i < 3; at += (n[i++] + 7) / 8 * 8)
         for (int r = 0; r < R; ++r) {
             ref::dequant(ref::Q4_K, w.as<uint8_t>() + (size_t) rb * (R * i + r), wf.data(), K);
             for (int c = 0; c < n[i]; ++c) {
-                const float* v = xf.data() + (size_t) tok.as<int32_t>()[at + c] * K;
+                const float* v = xf.data() + (size_t) (at + c) * K;
                 double want = 0, mag = 0;
                 for (int k = 0; k < K; ++k) { want += (double) wf[(size_t) k] * v[k]; mag += std::fabs((double) wf[(size_t) k] * v[k]); }
                 if (!(std::fabs(y.as<float>()[(at + c) * R + r] - want) <= 1e-5 * mag)) { why = "wrong results"; return false; }
@@ -230,9 +233,9 @@ void Window::big_split(int l, int gi) {
     const size_t R = std::max<size_t>(1, std::min(S, (size_t) p.xup * 2));
     std::vector<int> row((size_t) nexp_, -1);
     for (int e : order) {
-        const int c = n[(size_t) e], pr = l * nexp_ + e;
-        if (c > room) continue;
-        if (xs_.slot_of[(size_t) pr] >= 0) { if (c >= p.xmin) { mine.push_back(e); room -= c; } continue; }
+        const int c = n[(size_t) e], c8 = (c + 7) / 8 * 8, pr = l * nexp_ + e;   // (an expert's picks take rows in groups of 8)
+        if (c8 > room) continue;
+        if (xs_.slot_of[(size_t) pr] >= 0) { if (c >= p.xmin) { mine.push_back(e); room -= c8; } continue; }
         if (ncp >= p.xup || c < p.xumin) continue;
         const auto use = [&](int s) { const int q = xs_.pair_of[(size_t) s]; return q < 0 ? -1.0f : p.score[(size_t) q]; };
         // the slot of the main area used least, if this expert is used more; else the next one of the last few slots, which are taken in turn (for
@@ -255,31 +258,34 @@ void Window::big_split(int l, int gi) {
         }
         ++ncp;
         mine.push_back(e);
-        room -= c;
+        room -= c8;
     }
     // (a slot taken over above may have been one of this layer's: its picks go back to the CPU)
     mine.erase(std::remove_if(mine.begin(), mine.end(), [&](int e) { return xs_.slot_of[(size_t) l * nexp_ + e] < 0; }), mine.end());
     struct Tile { uint32_t off[3], first, n; }* t = g.xt.as<Tile>();
     uint32_t nt = 0, at = 0;
+    int64_t did = 0;
+    int32_t *map = g.xmap.as<int32_t>(), *tok = g.xtok.as<int32_t>();
     for (int e : mine) {
         const size_t s = (size_t) xs_.slot_of[(size_t) l * nexp_ + e];
         row[(size_t) e] = (int) at;
-        for (int c = 0; c < n[(size_t) e]; c += 64)
-            t[nt++] = {{(uint32_t) (s * P16), (uint32_t) ((S + s) * P16), (uint32_t) ((2 * S + s) * P16)}, at + (uint32_t) c, (uint32_t) std::min(64, n[(size_t) e] - c)};
+        for (int c = 0; c < n[(size_t) e]; c += 32)
+            t[nt++] = {{(uint32_t) (s * P16), (uint32_t) ((S + s) * P16), (uint32_t) ((2 * S + s) * P16)}, at + (uint32_t) c, (uint32_t) std::min(32, n[(size_t) e] - c)};
+        did += n[(size_t) e];
         at += (uint32_t) n[(size_t) e];
+        while (at % 8) tok[at++] = 0;
     }
-    int32_t *map = g.xmap.as<int32_t>(), *tok = g.xtok.as<int32_t>();
     for (int i = 0; i < np; ++i) {
         const int e = ids[i], r = row[(size_t) e];
         map[i] = r < 0 ? -1 : r;
         p.left[(size_t) i] = r < 0 ? e : -1;
         if (r >= 0) { tok[r] = i / TOPK; ++row[(size_t) e]; }
     }
-    // grids: the copies, gate and up, h, down; and h's blocks
-    const uint32_t nh = at * (uint32_t) (NFF / 32);
-    const uint32_t gr[13] = {(uint32_t) (p.xpart / 16384), (uint32_t) (3 * ncp), 1, (uint32_t) NFF / 32, nt, 2, (nh + 255) / 256, 1, 1, (uint32_t) N / 32, nt, 1, nh};
+    // grids: the copies, gate and up, h, down; h's blocks; the grid of the input's columns and their blocks
+    const uint32_t nh = at * (uint32_t) (NFF / 32), nx = at * (uint32_t) (N / 32);
+    const uint32_t gr[17] = {(uint32_t) (p.xpart / 16384), (uint32_t) (3 * ncp), 1, (uint32_t) NFF / 64, nt, 2, (nh + 255) / 256, 1, 1, (uint32_t) N / 64, nt, 1, nh, (nx + 255) / 256, 1, 1, nx};
     std::memcpy(g.xg.ptr, gr, sizeof gr);
-    p.xpicks += at; p.xall += np; p.xcopied += ncp;
+    p.xpicks += did; p.xall += np; p.xcopied += ncp;
 }
 
 // STRATA_METAL_EXPERT_CHECK=1 with STRATA_METAL_PROMPT_OPPROF=1: some of the GPU's picks of turn s, and the same ones by the CPU's kernels,
@@ -489,18 +495,18 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         const int ty = q != q8off_.end() ? (int) ref::Q8_0 : (int) t.type;
         a.row_bytes = (int) ref::row_bytes(ty, a.K);
         a.ldy = a.rows;
-        const bool dot = p.dp4a && packed_.count(t.name) && a.K % 64 == 0;
+        const bool dot = p.dp4a && packed_.count(t.name) && a.K % 128 == 0;
         if (dot && (qx != &x || qk != a.K)) {
-            const uint32_t n = (uint32_t) ((size_t) T * a.K / 32);
-            D(PP("pb_q8"), "to 8 bits", {A::B(x), A::B(p.xq), A::B(p.xqs), A::V(n)}, n256(n), 1, 256);
+            const uint32_t n[2] = {(uint32_t) ((size_t) T * a.K / 32), (uint32_t) a.K / 32};
+            D(PP("pb_q8"), "to 8 bits", {A::B(x), A::B(p.xq), A::B(p.xqs), A::V(n)}, n256(n[0]), 1, 256);
         }
-        const uint32_t gx = dot ? (uint32_t) (a.rows + 31) / 32 : (uint32_t) (a.rows + 63) / 64, gy = (uint32_t) (T + 63) / 64;
+        const uint32_t gx = dot ? (uint32_t) (T + 31) / 32 : (uint32_t) (a.rows + 63) / 64, gy = dot ? (uint32_t) (a.rows + 63) / 64 : (uint32_t) (T + 63) / 64;
         uint32_t sl = 1;
         while (gx * gy * sl < 192 && a.K / (int) sl > 256 && (int) (2 * sl) * a.rows <= HC * N) sl *= 2;
         const mtl::Arg wa = q != q8off_.end() ? A::B(Q8_, q->second) : A::B(W_, t.offset);
         if (dot) {
             const struct { int K, rows, cols, row_bytes, ldy; uint32_t zero; } da{a.K, a.rows, a.cols, a.row_bytes, a.ldy, 0};
-            D(&p.dot, what, {wa, A::B(p.xq), A::B(sl > 1 ? part : y), A::V(da), A::B(p.xqs)}, gx, gy, 64, sl);
+            D(&p.dot, what, {wa, A::B(p.xq), A::B(sl > 1 ? part : y), A::V(da), A::B(p.xqs)}, gx, gy, 128, sl);
         } else D(PP(packed_.count(t.name) ? "ml_q8p" : "ml_" + std::to_string(ty)), what, {wa, A::B(x), A::B(sl > 1 ? part : y), A::V(a)},
           gx, gy, 64, sl);
         if (sl > 1) {
@@ -610,25 +616,27 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         mul("shared", TN(b + "ffn_down_shexp.weight"), p.hh, G.ys, p.xn);
         mul("shared", TN(b + "ffn_gate_inp_shexp.weight"), p.mixed, G.sgv, p.xn);
         waits.push_back((int) ds.size());
-        if (p.xs) {   // the picks the GPU does: big_split's lists.  Work space: p.xn (gates, ups | h in 8 bits | its scales), p.big (the outputs)
+        if (p.xs) {   // the picks the GPU does: big_split's lists.  Work space: p.xn (gates, ups | h in 8 bits | its scales | the input's columns |
+            // their scales), p.big (the outputs)
             const auto I = [&](const mtl::Pipeline* pp, const std::string& what, std::vector<mtl::Arg> a, uint32_t tg, size_t grid) {
                 mtl::Dispatch d;
                 d.p = pp;
                 d.args = std::move(a);
                 d.tg[0] = tg;
                 d.indirect = &G.xg;
-                d.ind_off = 12 * grid;
+                d.ind_off = grid < 13 ? 12 * grid : 4 * grid;
                 push(ds, d);
                 name.push_back(what);
                 qx = nullptr;
             };
-            const size_t cap = (size_t) p.xcap, oq = 4 * 2 * cap * NFF, os = oq + cap * NFF;
+            const size_t cap = (size_t) p.xcap, oq = 4 * 2 * cap * NFF, os = oq + cap * NFF, ox = os + cap * NFF / 4, oxs = ox + cap * N;
             struct { int K, rows, row_bytes, down, zstride; uint32_t zero; } gu{N, NFF, N / 256 * 144, 0, (int) (cap * NFF), 0}, dn{NFF, N, NFF / 256 * 144, 1, 0, 0};
-            const uint32_t words = (uint32_t) (p.xpart / 64), zs = (uint32_t) (cap * NFF), ca[2] = {uT, N};
+            const uint32_t words = (uint32_t) (p.xpart / 64), ha[2] = {(uint32_t) NFF / 32, (uint32_t) (cap * NFF)}, xa[2] = {(uint32_t) N / 32, 0}, ca[2] = {uT, N};
             I(PP("pb_copy"), "experts: copy", {A::B(G.xst), A::B(XS_), A::B(G.xcp), A::V(words)}, 256, 0);
-            I(&p.q4, "experts: gate, up", {A::B(XS_), A::B(G.xq), A::B(G.xqs), A::B(p.xn), A::V(gu), A::B(G.xt), A::B(G.xtok)}, 64, 1);
-            I(PP("pb_xh"), "experts: h", {A::B(p.xn), A::B(p.xn, oq), A::B(p.xn, os), A::V(zs), A::B(G.xg, 48)}, 256, 2);
-            I(&p.q4, "experts: down", {A::B(XS_), A::B(p.xn, oq), A::B(p.xn, os), A::B(p.big), A::V(dn), A::B(G.xt), A::B(G.xtok)}, 64, 3);
+            I(PP("pb_xq"), "experts: x", {A::B(G.xq), A::B(G.xqs), A::B(p.xn, ox), A::B(p.xn, oxs), A::V(xa), A::B(G.xg, 64), A::B(G.xtok)}, 256, 13);
+            I(&p.q4, "experts: gate, up", {A::B(XS_), A::B(p.xn, ox), A::B(p.xn, oxs), A::B(p.xn), A::V(gu), A::B(G.xt)}, 128, 1);
+            I(PP("pb_xh"), "experts: h", {A::B(p.xn), A::B(p.xn, oq), A::B(p.xn, os), A::V(ha), A::B(G.xg, 48)}, 256, 2);
+            I(&p.q4, "experts: down", {A::B(XS_), A::B(p.xn, oq), A::B(p.xn, os), A::B(p.big), A::V(dn), A::B(G.xt)}, 128, 3);
             D(PP("pb_combine"), "from the CPU", {A::B(G.cy), A::B(G.ys), A::B(G.sgv), A::B(p.bo), A::V(ca), A::B(p.big), A::B(G.xmap), A::B(G.cw)}, n256((size_t) T * N), 1, 256);
         } else
         D(P(lib_, "moe_combine_cpu", {}, "moe_combine_cpu"), "from the CPU", {A::B(G.cy), A::B(G.ys), A::B(G.sgv), A::B(p.bo), A::V(g)}, n256((size_t) T * N), 1, 256);
