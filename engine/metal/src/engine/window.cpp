@@ -438,6 +438,7 @@ public:
 
 private:
     const gguf::Tensor& T(const std::string& name) const {
+        if (!half_.empty()) if (const auto h = half_.find(name); h != half_.end()) return h->second;
         const gguf::Tensor* t = f_.find(name);
         if (!t) { std::fprintf(stderr, "strata metal: the model has no tensor %s\n", name.c_str()); std::exit(2); }
         return *t;
@@ -773,7 +774,10 @@ private:
     bool arena_mem_valid_ = false;
     bool stream_arena(std::string& err);
     double run_ds(Cached& c);
+    void patch_pos(Cached& c, int64_t pos0, int Tn);   // the positions of a cached window
     double run_segs(const std::vector<mtl::Dispatch>& ds, const std::vector<int>& cuts);
+    int win_key_[2] = {-1, -1};   // the last two windows' (wcache_)
+    int64_t win_pos_ = 0;
     // prompts on the matrix units (prompt_chunk below)
     struct PromptGemm;
     PromptGemm* pg_ = nullptr;
@@ -887,13 +891,31 @@ public:
     bool cpu_moe_ = false;
     CpuMoe cm_;
     mtl::Buffer cx_x_, cx_ids_, cx_w_, cx_y_;   // the hand-over, in RAM
+    mtl::Buffer cx_mark_;                        // moe_export_sum's sums and flag: the hand-over is whole before its event.  STRATA_METAL_MARK=0: none
+    bool mark_seen() {
+        volatile uint32_t* m = cx_mark_.as<uint32_t>();
+        if (m[2] == 0) return false;
+        uint32_t a = 0, b = 0;
+        const auto add = [&](const uint32_t* v, uint32_t n, uint32_t at) {
+            for (uint32_t i = 0; i < n; ++i) { const uint32_t x = v[i], k = 2 * (at + i); a += x * (k + 1); b += (x ^ (x >> 15)) * (k + 0x9e3779b1u); }
+        };
+        add(cx_x_.as<uint32_t>(), (uint32_t) N, 0);
+        add(cx_ids_.as<uint32_t>(), (uint32_t) TOPK, (uint32_t) N);
+        add(cx_w_.as<uint32_t>(), (uint32_t) TOPK, (uint32_t) (N + TOPK));
+        return m[0] == a && m[1] == b;
+    }
+    const std::function<bool()> mark_fn_ = [this] { return mark_seen(); };
+    const std::function<void()> open_turn_ = [this] { cx_->open_turn(); };
     double cm_ms_ = 0;                           // host time in the experts, the last window
     // ---- the busiest experts in what is left of the GPU's memory (expert_slots.hpp).  STRATA_METAL_EXPERT_CACHE_MB: its size (0 = off;
     // default: what is free, less STRATA_METAL_EXPERT_CACHE_KEEP_MB, 500); STRATA_METAL_EXPERT_SWAPS: a token's swaps (8; 0 = fixed);
     // STRATA_METAL_EXPERT_FADE: what a token leaves of the counts (0.98).
     ExpertSlots xs_;
-    mtl::Buffer XS_, smapx_;                     // the slots (all gates, all ups, all downs) and the table the kernels read
+    mtl::Buffer XS_, smapx_;                     // the slots (gate, up, down of one expert each) and the table the kernels read
     int xs_n_ = 0;
+    int xs_lent_ = 0;                            // slots behind these that are the prompt's work space while it is read (big_init)
+    bool xs_alloc(size_t lent, size_t other);
+    void xs_lend(bool open);
     double xs_ms_ = 0;
     const std::vector<int>* run_cut_l_last_ = nullptr;
     bool xs_dirty_ = false;
@@ -909,6 +931,7 @@ public:
     int big_rows();              // tokens a group, 0 = not on this Mac / model
     void big_init(int rows);
     void big_map();
+    void big_fill(const std::vector<ExpertSlots::Swap>& v);
     int big_slots() const;       // the fewest expert slots a prompt can use, 0: none wanted
     bool big_dot_check(std::string& why);
     bool big_q4_check(std::string& why);
@@ -932,8 +955,9 @@ public:
                 std::fwrite(h, 4, 2, trace);
                 std::fwrite(cx_ids_.as<int32_t>(), 4, (size_t) seg_T_ * TOPK, trace);
             }
+            if (cx_mark_.handle) cx_mark_.as<uint32_t>()[2] = 0;   // this one is taken: the next turn's flag
             cm_.run((*run_cut_l_)[(size_t) s], seg_T_, cx_x_.as<float>(), cx_ids_.as<int32_t>(), cx_w_.as<float>(), cx_y_.as<float>(),
-                    xs_n_ > 0 ? xs_.slot_of.data() + (size_t) (*run_cut_l_)[(size_t) s] * nexp_ : nullptr);
+                    xs_n_ > 0 ? xs_.slot_of.data() + (size_t) (*run_cut_l_)[(size_t) s] * nexp_ : nullptr, cx_->watches() ? &open_turn_ : nullptr);
             if (xs_n_ > 0) {
                 const int base = (*run_cut_l_)[(size_t) s] * nexp_;
                 for (int i = 0; i < seg_T_ * TOPK; ++i) {
@@ -1088,6 +1112,7 @@ private:
     // Q8_0 rows stored for a GPU with its own memory: a row's codes in one run, its scales behind them (pack_q8_row; kernels: units.metal
     // q8p_add).  The names of the matrices kept so, in W_ and Q8_ (the host's mapping of the file is untouched); STRATA_METAL_PACKED=0: none
     std::set<std::string> packed_;
+    std::map<std::string, gguf::Tensor> half_;   // F32 matrices whose numbers are all BF16 ones, kept as BF16 in W_ (at the file's place, half as long): what T() gives
     std::set<std::pair<const mtl::Buffer*, size_t>> packed_at_;   // where they are: a kernel for the file's layout must not read them
     static void pack_q8_row(const uint8_t* src, uint8_t* dst, size_t K) {
         for (size_t b = 0; b < K / 32; ++b) { std::memcpy(dst + 32 * b, src + 34 * b + 2, 32); std::memcpy(dst + K + 2 * b, src + 34 * b, 2); }
@@ -1405,17 +1430,22 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
-    R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
+    // On a GPU with its own memory: the small results of the large matrices in RAM.  A result written to VRAM while the matrix is
+    // read from it costs the read a fifth of its speed (Radeon 5500M: 150 -> 185 GB/s without); fetching it for the next step costs less.
+    // STRATA_METAL_OUT_RAM: 1 the GDN inputs, 2 the logits, 4 the block's output, 8 the QSA inputs; 0: all in VRAM
+    const int out_ram = !cpu_moe_ ? 0 : std::getenv("STRATA_METAL_OUT_RAM") ? std::atoi(std::getenv("STRATA_METAL_OUT_RAM")) : 15;
+    auto O = [&](int bit, size_t bytes) { if (!(out_ram & bit)) return A(bytes); cx_->not_vram(bytes); return cx_->alloc_shared(bytes); };
+    R_ = A(4 * MAXT * HC * N); bo_ = O(4, 4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
-    sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
+    sg_ = A(4 * MAXT * 4); qfull_ = O(8, 4 * MAXT * G_QFULL); kcur_ = O(8, 4 * MAXT * G_KV); vcur_ = O(8, 4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD);
     part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
     tkcand_ = A(4 * (size_t) MAXT * kTopkSplit * kTopkSlot); tkcnt_ = A(4 * (size_t) MAXT * kTopkSplit);   // qsa_topk_part / _merge
-    cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
+    cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = O(2, 4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
@@ -1425,8 +1455,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         for (size_t i = 0; i < NGS; ++i) gst_spec_.push_back(A(GST_B));
         std::fprintf(stderr, "strata metal: retain full GDN verify states (%.1f MiB)\n", double(NGS * GST_B) / (1 << 20));
     }
-    qkvL_ = A(4 * NGS * MAXT * G_CONV); alL_ = A(4 * NGS * MAXT * G_HV); beL_ = A(4 * NGS * MAXT * G_HV);
-    zL_ = A(4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
+    qkvL_ = O(1, 4 * NGS * MAXT * G_CONV); alL_ = O(1, 4 * NGS * MAXT * G_HV); beL_ = O(1, 4 * NGS * MAXT * G_HV);
+    zL_ = O(1, 4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
     if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); sxg_ = A(4 * (776 + (size_t) MAXT * TOPK)); }
@@ -1602,6 +1632,16 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             if (nm.find("_exps.") != std::string::npos || nm == "token_embd.weight" || nm == "per_layer_token_embd.weight" || x.shape.size() != 2) continue;
             if (nm.find("hc_") != std::string::npos) { if (hc && nm.find("_norm") == std::string::npos) packed_.insert(nm); }
             else if (x.type == ref::Q8_0 && x.shape[0] % 512 == 0) packed_.insert(nm);
+            else if (x.type == ref::F32 && nm.find(".ffn_gate_inp.weight") != std::string::npos && x.shape[0] % 16 == 0) {   // the router: half the bytes to read, the same numbers
+                const uint32_t* v = (const uint32_t*) ((const uint8_t*) f_.map + x.offset);
+                uint32_t low = 0;
+                for (size_t i = 0; i < x.bytes / 4; ++i) low |= v[i];
+                if (low & 0xFFFF) continue;
+                gguf::Tensor h = x;
+                h.type = ref::BF16;
+                h.bytes = x.bytes / 2;
+                half_.emplace(nm, h);
+            }
         }
     }
     {
@@ -1736,6 +1776,7 @@ bool Window::cpu_moe_open(std::string& err) {
     setenv("STRATA_KQ256", "1", 0);                   // Q4_K rows for a whole window at once: the same bits, 15% less CPU time a prompt window
     setenv("STRATA_METAL_SEG_FILL_ITERS", "16000", 0);
     cx_x_ = cx_->alloc_shared(4 * (size_t) MAXT * N);
+    if (const char* e = std::getenv("STRATA_METAL_MARK"); !(e && std::string(e) == "0")) cx_mark_ = cx_->alloc_shared(256);
     cx_y_ = cx_->alloc_shared(4 * (size_t) MAXT * N);
     cx_ids_ = cx_->alloc_shared(4 * (size_t) MAXT * TOPK);
     cx_w_ = cx_->alloc_shared(4 * (size_t) MAXT * TOPK);
@@ -1787,6 +1828,9 @@ bool Window::upload_dense(std::string& err) {
                     std::memcpy(dst + (lo - off), row.data() + (lo - r0), hi - lo);
                 }
             }
+            for (const auto& [nm, t] : half_)   // the upper halves of the floats, side by side
+                for (size_t b = std::max<size_t>(a, t.offset), t0 = t.offset, t1 = std::min<size_t>(e, t0 + t.bytes); b < t1; ++b)
+                    dst[b - off] = map[t0 + (b - t0) / 2 * 4 + 2 + ((b - t0) & 1)];
         };
         std::vector<std::thread> th;
         for (size_t a = off; a < off + n; a += step) th.emplace_back(part, a, std::min(a + step, off + n));
@@ -1814,7 +1858,7 @@ bool Window::upload_dense(std::string& err) {
         std::fprintf(stderr, "strata metal: STRATA_METAL_PACKED_CHECK: %zu matrices, %zu wrong blocks\n", pk.size(), bad);
         if (bad) std::exit(2);
     }
-    if (!packed_.empty()) std::fprintf(stderr, "strata metal: %zu matrices repacked for the GPU's memory (STRATA_METAL_PACKED=0: as in the file)\n", packed_.size());
+    if (!packed_.empty()) std::fprintf(stderr, "strata metal: %zu matrices repacked for the GPU's memory (STRATA_METAL_PACKED=0: as in the file), %zu routers halved to BF16 without loss\n", packed_.size(), half_.size());
     return true;
 }
 
@@ -2642,6 +2686,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         x.args = {mtl::Arg::B(XF_.b), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(cx_x_), mtl::Arg::B(cx_ids_), mtl::Arg::B(cx_w_), mtl::Arg::V(g)};
         x.grid[0] = (ntok * N + 255) / 256;
         x.tg[0] = 256;
+        if (ntok == 1 && cx_mark_.handle) {
+            x.p = P(lib_, "moe_export_sum", {}, "moe_export_sum");
+            x.args.push_back(mtl::Arg::B(cx_mark_));
+            x.grid[0] = 1;
+        }
         push(ds, x);
         cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts; the GPU has the shared expert meanwhile
         cut_l_->push_back(l);
@@ -2665,12 +2714,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             };
             static const std::array<int, 3> gu = tile("STRATA_METAL_MOE_GU", 8, 1, 4), dn = tile("STRATA_METAL_MOE_DN", 4, 1, 4);
             a.gate_off = 0;
-            a.up_off = (uint64_t) xs_n_ * cm_.gu_bytes();
+            a.up_off = cm_.gu_bytes();
             a.down_off = 2 * a.up_off;
             a.gu_row = (uint32_t) ref::row_bytes(tg_.type, N);
             a.d_row = (uint32_t) ref::row_bytes(td.type, NFF);
-            a.gu_stride = cm_.gu_bytes();
-            a.d_stride = cm_.down_bytes();
+            a.gu_stride = a.d_stride = 2 * cm_.gu_bytes() + cm_.down_bytes();
             a.gx_gu = NFF / (gu[2] * (32 / gu[0]) * gu[1]);
             a.gx_dn = N / (dn[2] * (32 / dn[0]) * dn[1]);
             mtl::Dispatch pl, hg, hd;
@@ -3210,6 +3258,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
                            : ((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                  (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0))
                     + (use_vhead ? 50000000 : 0);
+    win_key_[1] = win_key_[0];
+    win_key_[0] = key;
+    win_pos_ = pos0;
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
@@ -3218,16 +3269,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (hit != wcache_.end()) {
         // the same window shape: only the positions change (QSA's cells, the score grid)
         Cached& c = hit->second;
-        for (const auto& [i, kind] : c.qsa) {
-            mtl::Dispatch& d = c.ds[(size_t) i];
-            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
-            // the QsaArgs: the dispatch's last inline argument (qsa_prep has the M-RoPE table bound after it)
-            mtl::Arg* qa = nullptr;
-            for (auto& g : d.args)
-                if (!g.bytes.empty()) qa = &g;
-            std::memcpy(qa->bytes.data(), &a, sizeof a);
-            if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
-        }
+        patch_pos(c, pos0, Tn);
         seg_T_ = Tn;
         if (!rows_ && Tn > 1) {
         solo_pos0_ = pos0;
@@ -3558,6 +3600,19 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
     return true;
 }
 
+void Window::patch_pos(Cached& c, int64_t pos0, int Tn) {
+    for (const auto& [i, kind] : c.qsa) {
+        mtl::Dispatch& d = c.ds[(size_t) i];
+        QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
+        // the QsaArgs: the dispatch's last inline argument (qsa_prep has the M-RoPE table bound after it)
+        mtl::Arg* qa = nullptr;
+        for (auto& g : d.args)
+            if (!g.bytes.empty()) qa = &g;
+        std::memcpy(qa->bytes.data(), &a, sizeof a);
+        if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
+    }
+}
+
 double Window::run_ds(Cached& c) {
     if (cpu_moe_) {
         const int Tn = seg_T_;
@@ -3571,15 +3626,29 @@ double Window::run_ds(Cached& c) {
         if (ple_on_) sp.push_back({&normW_, 0, 4 * (size_t) Tn * G_HCD});
         for (const auto& b : tail_) sp.push_back({&b, 0, TAIL_B});
         if (Tn > 1) sp.push_back({&ikrL_, 0, ikrL_.bytes});
+        // One token after another: the next window is the one before this (the two parities of the running state), a cell on.  Encode it while
+        // the GPU does this one's end: 1.7 ms in which it had nothing to do.  STRATA_METAL_AHEAD=0: not.
+        static const bool ahead = !(std::getenv("STRATA_METAL_AHEAD") && std::getenv("STRATA_METAL_AHEAD")[0] == '0');
+        cx_->after_turns = nullptr;
+        if (ahead && Tn == 1 && !rows_ && win_head_) {
+            const auto nx = wcache_.find(win_key_[1]);
+            if (nx != wcache_.end() && &nx->second != &c) {
+                Cached* n = &nx->second;
+                cx_->after_turns = [this, n, sp] { patch_pos(*n, win_pos_ + 1, 1); cx_->prepare_graph_seg(n->ds, n->cuts, n->waits, sp); };
+            }
+        }
         cx_->end_sync(std::move(sp));
         if (xs_dirty_) { cx_->wrote(smapx_); xs_dirty_ = false; }
         run_cut_l_ = &c.cut_l;
         cm_ms_ = 0;
         // The Radeon lowers its clock during the host's turns: a small filler kernel keeps it up (T1: 66 -> 59 ms a token).  Armed only
         // while a window runs, as an armed filler holds a core.  STRATA_METAL_SEG_FILL=off turns it off.
-        cx_->set_seg_fill(1);
+        cx_->turn_ready = Tn == 1 && cx_mark_.handle ? &mark_fn_ : nullptr;
+        if (!cx_->watches()) cx_->set_seg_fill(1);   // (a GPU that watches keeps its clock)
         const double r = cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
         cx_->set_seg_fill(0);
+        cx_->after_turns = nullptr;
+        cx_->turn_ready = nullptr;
         run_cut_l_last_ = &c.cut_l;
         run_cut_l_ = nullptr;
         const double tx = now_ms();
@@ -3587,14 +3656,18 @@ double Window::run_ds(Cached& c) {
         xs_ms_ += now_ms() - tx;
         static const bool prof = std::getenv("STRATA_METAL_PROFILE") != nullptr;
         if (prof) {   // where a window's time goes: the experts, the wait for the GPU before each host turn, the rest
-            static std::map<int, std::array<double, 6>> acc;
+            static std::map<int, std::array<double, 7>> acc;
+            static uint64_t lk[3] = {0, 0, 0}, early = 0;
             const auto tm = cx_->seg_timing();
             cx_->reset_seg_timing();
             auto& x = acc[Tn * 2 + (win_head_ ? 1 : 0)];
-            x[0] += 1; x[1] += cm_ms_; x[2] += tm.spin_ms; x[3] += tm.encode_ms; x[4] += tm.wait_ms; x[5] += r * 1e3;
+            x[0] += 1; x[1] += cm_ms_; x[2] += tm.spin_ms; x[3] += tm.encode_ms; x[4] += tm.wait_ms; x[5] += r * 1e3; x[6] += (double) tm.n_ready;
             if ((long) x[0] % 20 == 0)
-                std::fprintf(stderr, "strata metal cpu-moe: T%d%s %4.0f windows: total %.2f ms = CPU experts %.2f + waiting for the GPU %.2f + tail %.2f; encode %.2f\n",
-                             Tn, win_head_ ? "" : " nohead", x[0], x[5] / x[0], x[1] / x[0], x[2] / x[0], x[4] / x[0], x[3] / x[0]);
+                std::fprintf(stderr, "strata metal cpu-moe: T%d%s %4.0f windows: total %.2f ms = CPU experts %.2f + waiting for the GPU %.2f + tail %.2f; encode %.2f, %.0f%% ahead\n",
+                             Tn, win_head_ ? "" : " nohead", x[0], x[5] / x[0], x[1] / x[0], x[2] / x[0], x[4] / x[0], x[3] / x[0], 100 * x[6] / x[0]);
+            early += tm.n_early;
+            lk[0] += tm.looks; lk[1] += tm.n_look; lk[2] += tm.n_out;
+            if ((long) x[0] % 20 == 0 && lk[1] > 0) std::fprintf(stderr, "strata metal: the GPU's watch: %.0f looks a turn, over %d in %llu of %llu turns; %llu begun before their event\n", (double) lk[0] / (double) lk[1], 1024, (unsigned long long) lk[2], (unsigned long long) lk[1], (unsigned long long) early);
             if ((long) x[0] % 20 == 0 && xs_n_ > 0) {
                 std::fprintf(stderr, "strata metal expert cache: %.1f%% of the picks on the GPU, %lld swaps, %.2f ms a window between windows (since the last line)\n",
                              100.0 * (double) xs_hit_ / (double) std::max<int64_t>(1, xs_all_), (long long) xs_swaps_, xs_ms_ / 20);
@@ -3671,23 +3744,32 @@ void stream_atexit() {
 }  // namespace
 
 // The slots: as many experts as the GPU's free memory holds, filled from the expert profile (without one: the first of every layer).
-void Window::xs_open() {
+// lent: bytes behind the slots for the prompt's work space; other: what will be allocated after this
+bool Window::xs_alloc(size_t lent, size_t other) {
     const auto mb = [](const char* n, double d) { const char* e = std::getenv(n); return (e ? std::atof(e) : d) * 1048576.0; };
     const size_t blob = 2 * cm_.gu_bytes() + cm_.down_bytes();
-    const double left = (double) cx_->vram_left() - mb("STRATA_METAL_EXPERT_CACHE_KEEP_MB", 500);
+    const double room = (double) cx_->vram_left() - (double) lent - (double) other, left = room - mb("STRATA_METAL_EXPERT_CACHE_KEEP_MB", 500);
+    xs_lent_ = (int) (lent / blob);
+    lent = (lent + 16383) / 16384 * 16384;
     double want = mb("STRATA_METAL_EXPERT_CACHE_MB", 1e6);
-    want = std::min(std::min(want, left), (double) cx_->max_buffer_length());
+    want = std::min(std::min(want, left), (double) cx_->max_buffer_length() - (double) lent);
     int n = want > 0 ? (int) (want / (double) blob) : 0;
     n = std::min(n, G_NL * nexp_);
     // (a long context may leave no room: the prompt still wants a few to hand its busiest experts over through, out of what is kept free)
     const int few = big_slots();
-    if (n < few && std::getenv("STRATA_METAL_EXPERT_CACHE_MB") == nullptr && (double) cx_->vram_left() - (double) few * blob > 300.0 * 1048576.0) n = few;
-    else if (n < 32) { std::fprintf(stderr, "strata metal: no routed experts on the GPU (%.0f MiB free for them)\n", std::max(0.0, left) / 1048576.0); return; }
-    XS_ = cx_->alloc_private((size_t) n * blob, true);
-    if (XS_.handle == nullptr) { std::fprintf(stderr, "strata metal: no block of %.0f MiB for the experts on the GPU\n", (double) n * blob / 1048576.0); return; }
-    const double t0 = now_ms();
+    if (n < few && std::getenv("STRATA_METAL_EXPERT_CACHE_MB") == nullptr && room - (double) few * blob > 300.0 * 1048576.0) n = few;
+    else if (n < 32) { std::fprintf(stderr, "strata metal: no routed experts on the GPU (%.0f MiB free for them)\n", std::max(0.0, left) / 1048576.0); return false; }
+    XS_ = cx_->alloc_private((size_t) n * blob + lent, true);
+    if (XS_.handle == nullptr) { std::fprintf(stderr, "strata metal: no block of %.0f MiB for the experts on the GPU\n", ((double) n * blob + (double) lent) / 1048576.0); return false; }
     xs_n_ = n;
-    xs_.init(G_NL * nexp_, n);
+    return true;
+}
+void Window::xs_open() {
+    if (xs_n_ == 0 && !xs_alloc(0, 0)) return;
+    const size_t blob = 2 * cm_.gu_bytes() + cm_.down_bytes();
+    const int n = xs_n_;
+    const double t0 = now_ms();
+    xs_.init(G_NL * nexp_, n + xs_lent_, n);
     if (const char* e = std::getenv("STRATA_METAL_EXPERT_SWAPS")) xs_.swaps_max = std::max(0, std::atoi(e));
     if (const char* e = std::getenv("STRATA_METAL_EXPERT_FADE")) xs_.fade = (float) std::min(1.0, std::max(0.0, std::atof(e)));
     smapx_ = cx_->alloc(4 * (size_t) G_NL * nexp_);
@@ -3700,7 +3782,8 @@ void Window::xs_open() {
         if (strata::core::read_expert_profile(path, G_NL, nexp_, pr, ps, why)) for (const auto& x : pr) order.push_back((int) x.first * nexp_ + x.second);
         else std::fprintf(stderr, "strata metal: %s\n", why.c_str());
     }
-    for (int e = 0; e < nexp_ && (int) order.size() < n; ++e) for (int l = 0; l < G_NL; ++l) order.push_back(l * nexp_ + e);
+    for (int e = 0; e < nexp_ && (int) order.size() < n + xs_lent_; ++e) for (int l = 0; l < G_NL; ++l) order.push_back(l * nexp_ + e);
+    xs_.order.assign(order.begin(), order.end());
     std::vector<ExpertSlots::Swap> v;
     for (int p : order) {
         if ((int) v.size() == n) break;
@@ -3712,13 +3795,14 @@ void Window::xs_open() {
     cx_->copy_wait();
     std::memcpy(smapx_.ptr, xs_.slot_of.data(), smapx_.bytes);
     xs_dirty_ = true;
-    std::fprintf(stderr, "strata metal: the GPU holds %d of the %d routed experts (%.0f MiB), up to %d swaps a token, filled in %.0f ms\n",
-                 n, G_NL * nexp_, (double) n * blob / 1048576.0, xs_.swaps_max, now_ms() - t0);
+    std::fprintf(stderr, "strata metal: the GPU holds %d of the %d routed experts (%.0f MiB), %d more while it writes, up to %d swaps a token, filled in %.0f ms\n",
+                 n, G_NL * nexp_, (double) n * blob / 1048576.0, xs_lent_, xs_.swaps_max, now_ms() - t0);
 }
 
 void Window::xs_copy(const std::vector<ExpertSlots::Swap>& v, bool beside) {
     const size_t g = cm_.gu_bytes(), d = cm_.down_bytes(), blob = 2 * g + d;
     cx_->copy_wait();
+    if (v.size() > 32) { big_fill(v); return; }
     uint8_t* st = cx_->copy_staging(32 * blob);
     const auto part = [this, v, st, g, d, blob](size_t i) {
         const int p = v[i / 3].pair;
@@ -3728,21 +3812,31 @@ void Window::xs_copy(const std::vector<ExpertSlots::Swap>& v, bool beside) {
     };
     std::vector<mtl::Context::Copy> c;
     for (size_t i = 0; i < v.size(); ++i) {
-        const size_t s = (size_t) v[i].slot, n = (size_t) xs_n_;
-        c.push_back({i * blob, s * g, g});
-        c.push_back({i * blob + g, (n + s) * g, g});
-        c.push_back({i * blob + 2 * g, 2 * n * g + s * d, d});
+        c.push_back({i * blob, (size_t) v[i].slot * blob, blob});
     }
     if (beside) {
         xs_job_ = std::async(std::launch::async, [this, part, c] {
-            for (size_t i = 0; i < c.size(); ++i) part(i);
+            for (size_t i = 0; i < 3 * c.size(); ++i) part(i);
             cx_->copy_commit(XS_, c);
         });
         return;
     }
     std::atomic<size_t> nx{0};
-    cm_.parallel([&](int) { for (size_t i; (i = nx++) < c.size();) part(i); });
+    cm_.parallel([&](int) { for (size_t i; (i = nx++) < 3 * c.size();) part(i); });
     cx_->copy_commit(XS_, c);
+}
+
+// The work space of a prompt is full of experts while the model writes: closed before a prompt, opened after it.  What it takes comes window by
+// window (ExpertSlots::choose), so that one input always gives one output.
+void Window::xs_lend(bool open) {
+    if (xs_n_ == 0 || xs_lent_ == 0) return;
+    if (xs_job_.valid()) xs_job_.get();
+    cx_->copy_wait();
+    xs_.land();
+    xs_.lend(open);
+    cx_->pass_fences(!open);   // (the slots are untracked, and so is what a prompt keeps there)
+    std::memcpy(smapx_.ptr, xs_.slot_of.data(), smapx_.bytes);
+    xs_dirty_ = true;
 }
 
 // between two windows: the last window's copies count as held, the next ones are chosen and sent
@@ -6938,7 +7032,8 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                 k[1] = (int) std::min<int64_t>(C, left - k[0]);
             }
         };
-        struct End { ~End() { g_window->big_read_end(); } } end;   // no read is left under way, whichever way this ends
+        struct End { ~End() { g_window->big_read_end(); g_window->xs_lend(true); } } end;   // no read is left under way, whichever way this ends
+        if (n >= 16) g_window->xs_lend(false);
         std::vector<int32_t> tk32(4 * (size_t) C);
         while (n - c0 >= 16) {
             int k[2], m[2];

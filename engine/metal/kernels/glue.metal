@@ -84,6 +84,30 @@ kernel void moe_export(device const float* x [[buffer(0)]], device const int* id
     if (gid < a.n_tok * a.n_embd) xo[gid] = x[gid];
     if (gid < a.n_tok * a.topk) { io[gid] = ids[gid]; wo[gid] = w[gid]; }
 }
+// moe_export of one token by one group of 256 threads, with two sums over all it wrote and then a flag: a host that finds the flag and gets the
+// same sums from its memory has everything, before the event that says so
+static inline uint2 export_term(uint i, uint v) { return uint2(v * (2 * i + 1), (v ^ (v >> 15)) * (2 * i + 0x9e3779b1u)); }
+kernel void moe_export_sum(device const uint* x [[buffer(0)]], device const uint* ids [[buffer(1)]], device const uint* w [[buffer(2)]],
+                           device uint* xo [[buffer(3)]], device uint* io [[buffer(4)]], device uint* wo [[buffer(5)]],
+                           constant GlueArgs& a [[buffer(6)]], device uint* mark [[buffer(7)]], uint t [[thread_position_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint2 part[8];
+    uint2 s = 0;
+    for (uint i = t; i < a.n_embd; i += 256) { const uint v = x[i]; xo[i] = v; s += export_term(i, v); }
+    if (t < a.topk) {
+        const uint p = ids[t], q = w[t];
+        io[t] = p; wo[t] = q;
+        s += export_term(a.n_embd + t, p) + export_term(a.n_embd + a.topk + t, q);
+    }
+    const uint2 r = uint2(simd_sum(s.x), simd_sum(s.y));
+    if (lane == 0) part[sg] = r;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint2 z = 0;
+        for (int k = 0; k < 8; ++k) z += part[k];
+        mark[0] = z.x; mark[1] = z.y; mark[2] = 1;
+    }
+}
 kernel void moe_combine_cpu(device const float* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
                             device float* bo [[buffer(3)]], constant GlueArgs& a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
     const uint t = gid / a.n_embd;

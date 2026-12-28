@@ -111,6 +111,16 @@ struct Context::Impl {
     id<MTLCommandBuffer> ccb = nil;
     std::vector<Context::Span> end_sync, end_live;   // asked for the next graph; in the graph that runs now
     id<MTLBuffer> back = nil;                         // RAM the ranges come back through
+    id<MTLFence> pass_fence = nil, fence = nil;       // pass_fences: between the passes of the graphs with turns
+    id<MTLCommandBuffer> next_cb = nil;               // prepare_graph_seg's, not committed: valid from the event value next_base on, for that graph only
+    uint64_t next_base = 0, next_hash = 0;
+    size_t run_cuts = 0;
+    id<MTLComputePipelineState> look_ps = nil;        // the watch in front of a turn's wait (encode_seg)
+    id<MTLBuffer> look_buf = nil, look_old = nil;
+    size_t look_turns = 0;
+    bool look_bad = false, enc_look = false, next_look = false;   // the graph encoded last / next_cb has watches
+    std::atomic<uint64_t> turn_at{0};                 // the event value that opens the host's turn now taken; 0: it is set
+    double turn_open_s = 0;
     // the ranges copied to `back` by the GPU (a blit pass at the end of cb); land() puts them in the buffers' host copies
     void encode_back(id<MTLCommandBuffer> cb, const std::vector<Context::Span>& v) { encode_back(cb, v, back); }
     void land(const std::vector<Context::Span>& v) { land(v, back); }
@@ -2081,6 +2091,145 @@ Context::~Context() {
     delete impl_;
 }
 
+namespace {
+// everything a graph's encoding reads: two graphs with one hash encode the same commands
+uint64_t graph_hash(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits, const std::vector<Context::Span>& back) {
+    uint64_t h = 1469598103934665603ull;
+    const auto w = [&h](uint64_t x) { h = (h ^ x) * 0x9e3779b97f4a7c15ull; h ^= h >> 32; };
+    for (const Dispatch& d : ds) {
+        w((uint64_t) (uintptr_t) d.p->handle);
+        for (int k = 0; k < 3; ++k) { w(d.grid[k]); w(d.tg[k]); }
+        w(d.barrier); w(d.tg_mem); w(d.ind_off); w(d.indirect != nullptr ? (uint64_t) (uintptr_t) d.indirect->handle : 0);
+        for (const Arg& a : d.args) {
+            if (a.buf != nullptr) { w((uint64_t) (uintptr_t) a.buf->handle); w(a.buf->bias); }
+            w(a.off); w(a.bytes.size());
+            for (size_t i = 0; i < a.bytes.size(); i += 8) { uint64_t x = 0; std::memcpy(&x, a.bytes.data() + i, std::min<size_t>(8, a.bytes.size() - i)); w(x); }
+        }
+    }
+    for (int x : cuts) w((uint64_t) x);
+    for (int x : waits) w((uint64_t) x);
+    for (const auto& x : back) { w((uint64_t) (uintptr_t) x.b->handle); w(x.b->bias + x.off); w(x.bytes); }
+    return h;
+}
+// run_graph_seg's command buffer; its turns count from the event value `base`
+// The watch at the end of a turn (a GPU with its own memory).  A GPU that really stops at an event is started again by the driver: ~60 us,
+// 150 and more with every core at work, and an event set just before the GPU comes to it still costs 76.  So the host sets it in the middle
+// of its turn (Context::open_turn), the GPU goes through, and one thread then looks at a flag in RAM until the host's result is there: each
+// time in a line it has not read yet (its caches would show it the old value of one it has), ~0.9 us a look; after kLooks of them the looks
+// get rarer, ~0.5 s in all.  A stall before the event is set is waited for as before, however long; a watch that ran out ends the program,
+// as a command buffer that failed does.
+constexpr uint32_t kLooks = 1024, kLooksAll = 1536, kLookLine = 32;   // looks a turn, with the rare ones; words a line (128 bytes)
+template <class Impl> bool look_ready(Impl* impl_, size_t turns) {
+    static const bool off = std::getenv("STRATA_METAL_LOOK") && std::string(std::getenv("STRATA_METAL_LOOK")) == "0";
+    if (off || !impl_->discrete || impl_->look_bad) return false;
+    if (impl_->look_ps == nil) {
+        NSError* err = nil;
+        id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void look(device const uint* f [[buffer(0)]], constant uint& want [[buffer(1)]], constant uint2& n [[buffer(2)]], device uint* seen [[buffer(3)]]) {
+    uint i = 0, x = want;
+    for (; i < n.y; ++i) {
+        if (f[i * 32] == want) break;
+        if (i >= n.x) for (uint k = (i - n.x) * 1500; k > 0; --k) x = x * 1664525u + 1013904223u;
+    }
+    seen[0] = i;
+    seen[1] = x;
+}
+)MSL" options:nil error:&err];
+        if (lib) impl_->look_ps = [impl_->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"look"] error:&err];
+        if (impl_->look_ps == nil) { impl_->look_bad = true; std::fprintf(stderr, "mtl: no watch kernel (%s): the GPU stops at every turn\n", err ? [[err localizedDescription] UTF8String] : "?"); return false; }
+    }
+    if (impl_->look_turns < turns) {
+        if (impl_->next_cb != nil) return false;   // (cannot be: the ahead buffer has the same turns)
+        const MTLResourceOptions o = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        impl_->look_old = impl_->look_buf;   // a buffer still on its way keeps its lines
+        impl_->look_buf = [impl_->dev newBufferWithLength:turns * (kLooksAll + 1) * kLookLine * 4 options:o];
+        impl_->look_turns = turns;
+    }
+    return true;
+}
+template <class Impl> uint32_t* look_line(Impl* impl_, size_t turn, uint32_t i) { return (uint32_t*) [impl_->look_buf contents] + (turn * (kLooksAll + 1) + i) * kLookLine; }
+
+template <class Impl> id<MTLCommandBuffer> encode_seg(Impl* impl_, Context::SegTiming& seg_tm_, const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits, const std::vector<Context::Span>& back,
+                                                     uint64_t base) {
+        id<MTLSharedEvent> ev = impl_->ev;
+        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        static const bool conc = !(std::getenv("STRATA_METAL_CONC") && std::string(std::getenv("STRATA_METAL_CONC")) == "0");   // steps without a barrier flag beside each other
+        const bool serial = impl_->discrete && !conc;
+        size_t i = 0;
+        const bool look = impl_->enc_look = !waits.empty() && look_ready(impl_, cuts.size());
+        auto encoder = [&](size_t end, int watch = -1) {
+            // an empty segment (two cuts at one index: the MoE split's second cut sits where the first one's wait
+            // is) gets no encoder at all
+            if (i == end && !waits.empty() && watch < 0) return;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:serial ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+            mark_arena(impl_->arena, enc);
+            if (impl_->pass_fence != nil) [enc waitForFence:impl_->pass_fence];
+            const size_t first = i;
+            if (watch >= 0) {
+                const uint32_t want = (uint32_t) (base + 2 * watch + 2), n[2] = {kLooks, kLooksAll};
+                const NSUInteger o = (NSUInteger) watch * (kLooksAll + 1) * kLookLine * 4;
+                [enc setComputePipelineState:impl_->look_ps];
+                [enc setBuffer:impl_->look_buf offset:o atIndex:0];
+                [enc setBytes:&want length:4 atIndex:1];
+                [enc setBytes:n length:8 atIndex:2];
+                [enc setBuffer:impl_->look_buf offset:o + kLooksAll * kLookLine * 4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                if (!serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            for (; i < end; ++i) {
+                if (i > first && ds[i].barrier && !serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[i]);
+            }
+            if (impl_->pass_fence != nil) [enc updateFence:impl_->pass_fence];
+            [enc endEncoding];
+            ++seg_tm_.n_enc;
+        };
+        for (size_t s = 0; s <= cuts.size(); ++s) {
+            encoder(s < cuts.size() ? (size_t) cuts[s] : ds.size(), look ? (int) s - 1 : -1);
+            if (s < cuts.size()) {
+                [cb encodeSignalEvent:ev value:base + 2 * s + 1];
+                // the work between the signal and the wait: its own encoder, run while the host takes its turn
+                if (!waits.empty() && waits[s] > cuts[s]) encoder((size_t) waits[s]);
+                [cb encodeWaitForEvent:ev value:base + 2 * s + 2];
+            }
+        }
+        impl_->encode_back(cb, back);
+        return cb;
+}
+}  // namespace
+
+void Context::open_turn() {
+    const uint64_t v = impl_->turn_at.exchange(0, std::memory_order_acq_rel);
+    if (v == 0) return;
+    // a turn begun by turn_ready: the GPU's own signal must have landed first, or it would take the event's value back below v
+    const double t0 = now_s();
+    while (impl_->ev.signaledValue < v - 1 && now_s() - t0 < 2.0) {}
+    impl_->turn_open_s = now_s();
+    impl_->ev.signaledValue = v;
+}
+bool Context::watches() { return look_ready(impl_, 0); }
+
+void Context::pass_fences(bool on) {
+    if (on && impl_->fence == nil) impl_->fence = [impl_->dev newFence];
+    impl_->pass_fence = on ? impl_->fence : nil;
+}
+
+void Context::prepare_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits, const std::vector<Span>& back) {
+    @autoreleasepool {
+        const double t0 = now_s();
+        size_t tot = 0;
+        for (const auto& x : back) tot += (x.bytes + 255) / 256 * 256;
+        if (impl_->ev == nil || (tot > 0 && [impl_->back length] < tot)) return;   // (a larger hand-back buffer would take the running graph's away)
+        impl_->next_base = impl_->ev_v + 2 * impl_->run_cuts + 2;
+        impl_->next_hash = graph_hash(ds, cuts, waits, back);
+        impl_->next_cb = encode_seg(impl_, seg_tm_, ds, cuts, waits, back, impl_->next_base);
+        impl_->next_look = impl_->enc_look;
+        seg_tm_.ahead_ms += (now_s() - t0) * 1e3;
+    }
+}
+
 double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
                               void (*at_cut)(void*, int), void* user) {
     if (!waits.empty() && waits.size() != cuts.size()) {
@@ -2100,35 +2249,17 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
         id<MTLSharedEvent> ev = impl_->ev;
         const uint64_t base = impl_->ev_v;
-        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         const double t_enc0 = now_s();
-        size_t i = 0;
-        auto encoder = [&](size_t end) {
-            // an empty segment (two cuts at one index: the MoE split's second cut sits where the first one's wait
-            // is) gets no encoder at all
-            if (i == end && !waits.empty()) return;
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
-            mark_arena(impl_->arena, enc);
-            const size_t first = i;
-            for (; i < end; ++i) {
-                if (i > first && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                encode(enc, ds[i]);
-            }
-            [enc endEncoding];
-            ++seg_tm_.n_enc;
-        };
-        for (size_t s = 0; s <= cuts.size(); ++s) {
-            encoder(s < cuts.size() ? (size_t) cuts[s] : ds.size());
-            if (s < cuts.size()) {
-                [cb encodeSignalEvent:ev value:base + 2 * s + 1];
-                // the work between the signal and the wait: its own encoder, run while the host takes its turn
-                if (!waits.empty() && waits[s] > cuts[s]) encoder((size_t) waits[s]);
-                [cb encodeWaitForEvent:ev value:base + 2 * s + 2];
-            }
-        }
         impl_->end_live.swap(impl_->end_sync);
         impl_->end_sync.clear();
-        impl_->encode_back(cb, impl_->end_live);
+        id<MTLCommandBuffer> cb = impl_->next_cb;
+        if (cb == nil || impl_->next_base != base || impl_->next_hash != graph_hash(ds, cuts, waits, impl_->end_live)) {
+            impl_->next_cb = nil;
+            cb = encode_seg(impl_, seg_tm_, ds, cuts, waits, impl_->end_live, base);
+        } else { ++seg_tm_.n_ready; impl_->enc_look = impl_->next_look; }
+        impl_->next_cb = nil;
+        impl_->run_cuts = cuts.size();
+        const bool look = impl_->enc_look;   // only then may the host open its turn early
         seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
         const double t_commit0 = now_s();
         [cb commit];
@@ -2171,6 +2302,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
                 }
             } else {
                 while (ev.signaledValue < want) {
+                    if (turn_ready != nullptr && (*turn_ready)()) { ++seg_tm_.n_early; break; }
                     if (cb.status >= MTLCommandBufferStatusCompleted) break;   // an error: the wait below reports it
                 }
             }
@@ -2178,6 +2310,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             seg_tm_.spin_ms += spin;
             const double t_cut0 = now_s();
             if (fill == 1) fill_->want.fetch_add(1, std::memory_order_release);
+            impl_->turn_at.store(look ? base + 2 * s + 2 : 0, std::memory_order_release);
             at_cut(user, (int) s);
             if (fill == 1) fill_->want.fetch_sub(1, std::memory_order_release);
             if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
@@ -2192,8 +2325,15 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
                 seg_tm_.cut_at[k] += cut;
                 ++seg_tm_.n_at[k];
             }
-            ev.signaledValue = base + 2 * s + 2;
+            if (!look) ev.signaledValue = base + 2 * s + 2;
+            open_turn();
+            if (look) {   // the lines the GPU has not come to first: it looks from the event on, under 1.6 times a us
+                const uint32_t v = (uint32_t) (base + 2 * s + 2), at = std::min<uint32_t>(kLooks, (uint32_t) ((now_s() - impl_->turn_open_s) * 1e6 * 0.6));
+                for (uint32_t k = at; k < kLooksAll; ++k) *(volatile uint32_t*) look_line(impl_, s, k) = v;
+                for (uint32_t k = 0; k < at; ++k) *(volatile uint32_t*) look_line(impl_, s, k) = v;
+            }
         }
+        if (after_turns) after_turns();
         impl_->ev_v = base + 2 * cuts.size() + 2;
         const double t_wait0 = now_s();
         [cb waitUntilCompleted];
@@ -2203,6 +2343,10 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             std::exit(5);
         }
         impl_->land(impl_->end_live);
+        if (look) for (size_t s = 0; s < cuts.size(); ++s) { const uint32_t k = *look_line(impl_, s, kLooksAll);
+            if (k >= kLooksAll) { std::fprintf(stderr, "mtl: the host's turn %zu stalled for half a second after its middle and the GPU went on without it (STRATA_METAL_LOOK=0 waits however long)\n", s); std::exit(5); }
+            seg_tm_.looks += k; seg_tm_.n_out += k >= kLooks; ++seg_tm_.n_look;
+        }
         const double gpu = cb.GPUEndTime - cb.GPUStartTime;
         seg_tm_.gpu_ms += gpu * 1e3;
         return gpu;
@@ -2228,11 +2372,13 @@ double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vect
             if (i >= end) return;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:impl_->discrete ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
             mark_arena(impl_->arena, enc);
+            if (impl_->pass_fence != nil) [enc waitForFence:impl_->pass_fence];
             const size_t first = i;
             for (; i < end; ++i) {
                 if (i > first && ds[i].barrier && !impl_->discrete) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 encode(enc, ds[i]);
             }
+            if (impl_->pass_fence != nil) [enc updateFence:impl_->pass_fence];
             [enc endEncoding];
             ++seg_tm_.n_enc;
         };

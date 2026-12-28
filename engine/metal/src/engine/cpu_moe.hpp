@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -100,8 +101,9 @@ public:
     size_t down_bytes() const { return ds_; }
     template <class F> void parallel(F&& f) { pool_->run(f); }
     // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t])
+    // halfway: called once, by the thread that takes the middle range of gate and up
     // held: the layer's slot table (expert_slots.hpp) or null; a pick with a slot is the GPU's and left out of the sum
-    void run(int l, int T, const float* x, const int32_t* ids, const float* w, float* out, const int32_t* held = nullptr) {
+    void run(int l, int T, const float* x, const int32_t* ids, const float* w, float* out, const int32_t* held = nullptr, const std::function<void()>* halfway = nullptr) {
         struct Ent { int e, i; };   // expert, entry (token * K + pick)
         Ent ents[64 * 16];
         int n = 0;
@@ -113,7 +115,7 @@ public:
         const Layer& L = layers[(size_t) l];
         // Few experts (the GPU holds the others): each is cut into row ranges, so that no thread is left without work.  The rows' bits do
         // not depend on the cut.
-        const int nth = pool_->size(), cut = ng == 0 || ng >= 4 * nth ? 1 : std::min(8, (2 * nth + ng - 1) / ng), units = ng * cut;
+        const int nth = pool_->size(), cut = ng == 0 || ng >= 4 * nth ? 1 : std::min(8, (3 * nth + ng - 1) / ng), units = ng * cut;
         const auto lo = [cut](int rows, int c) { return (int) ((long) rows * c / cut) / 32 * 32; };
         std::atomic<int> nq{0}, nx{0}, ny{0}, qdone{0}, ydone{0};
         for (int g = 0; g < ng; ++g) gdone_[(size_t) g].store(0, std::memory_order_relaxed);
@@ -130,6 +132,7 @@ public:
             };
             kernels::cpu::NativeFmt f;
             for (int i; (i = nx++) < units;) {
+                if (i == units / 2 && halfway != nullptr) (*halfway)();   // a third of the work is done: the bytes of gate and up are 2/3
                 const int g = i / cut, c = i % cut, a = g0[g], nt = g0[g + 1] - a;
                 const uint8_t* blob = expert(g, f);
                 const void* ap[64];

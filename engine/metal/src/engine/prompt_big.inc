@@ -82,7 +82,23 @@ void Window::big_map() {
         const uintptr_t pg = 16384, a = (uintptr_t) w / pg * pg, z = ((uintptr_t) w + (size_t) nexp_ * p.xpart + pg - 1) / pg * pg;
         p.xw.push_back(cx_->wrap_map((void*) a, z - a));
     }
+    xs_.fill_max = 64;
     cx_->touch_host(p.xw);   // macOS wires a buffer at its first use, 5 ms each: here (0.6 s) and not in the first prompt's turns
+}
+
+// more experts than the staging block takes: straight from the mapped file, beside the next window
+void Window::big_fill(const std::vector<ExpertSlots::Swap>& v) {
+    BigPrompt& p = *bp_;
+    std::vector<mtl::Context::CopyFrom> c;
+    for (const auto& x : v) {
+        const size_t l = (size_t) (x.pair / nexp_), e = (size_t) (x.pair % nexp_);
+        const auto& L = cm_.layers[l];
+        for (size_t k = 0; k < 3; ++k) {
+            const mtl::Buffer& w = p.xw[3 * l + k];
+            c.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + e * p.xpart, ((size_t) x.slot * 3 + k) * p.xpart, p.xpart});
+        }
+    }
+    cx_->copy_commit(XS_, c);
 }
 
 int Window::big_slots() const { return bp_ && bp_->xs && bp_->xup > 0 ? 2 * bp_->xup + 4 : 0; }
@@ -101,39 +117,27 @@ void Window::big_init(int rows) {
     size_t tot = 0;
     constexpr int XC = 5;   // picks a token the GPU has room for
     const size_t XW = (size_t) XC * (2 * NFF + NFF / 4 + NFF / 16 + N / 4 + N / 16) + 64;   // their work space in p.xn (big_chunk: oq, os, ox, oxs)
-    auto V = [&](size_t n) { tot += 4 * n; mtl::Buffer b = cx_->alloc_private(4 * n); if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", 4 * n); std::exit(4); } return b; };
-    auto H = [&](size_t n) { tot += 4 * n; return cx_->alloc(4 * n); };
-    const auto U = [&](size_t n) { tot += n; mtl::Buffer b = cx_->alloc_private(n, true); if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", n); std::exit(4); } return b; };
-    for (auto& g : p.g) {
-        g.R = H(MT * HC * N);
-        if (ple_on_) { g.emb = cx_->alloc_shared(4 * MT * N); g.emb1 = cx_->alloc_shared(4 * MT * N); tot += 8 * MT * N; }
-        g.cx = cx_->alloc_shared(2 * MT * N); g.cy = cx_->alloc_shared(2 * MT * N);
-        g.vx = U(2 * MT * N); g.vy = U(2 * MT * N); g.vi = U(4 * MT * TOPK); g.vw = U(4 * MT * TOPK);
-        g.ci = cx_->alloc_shared(4 * MT * TOPK); g.cw = cx_->alloc_shared(4 * MT * TOPK);
-        g.inj[0] = V(MT * HC); g.inj[1] = V(MT * HC); g.ys = V(MT * N); g.sgv = V(MT);
-    }
-    if (ple_on_) { p.hist = V((size_t) G_HCD * strata::kernels::NG_HIST); p.normW = H(MT * G_HCD); p.pkey = V(MT * G_HCD); p.pval = V(MT * N); p.keyn = V(MT * G_HCD); p.qn = V(MT * G_HCD); p.gated = V(MT * G_HCD); }
-    p.bo = V(MT * N); p.xn = V(MT * std::max((size_t) HC * N, XW)); p.big = std::getenv("STRATA_METAL_EXPERT_CHECK") ? H(MT * (size_t) std::max({HC * N, G_CONV, G_QFULL, XC * N})) : V(MT * (size_t) std::max({HC * N, G_CONV, G_QFULL, XC * N}));
-    p.lo = V(MT * LR); p.mixed = V(MT * N); p.z = V(MT * G_ZV); p.al = V(MT * G_HV); p.be = V(MT * G_HV);
-    p.gqn = V(MT * G_HK * G_SS); p.gkn = V(MT * G_HK * G_SS); p.gvc = V(MT * G_ZV); p.ggb = V(MT * G_HV * 2); p.gkq = V(MT * G_HK);
-    p.go = V(MT * G_ZV); p.yh = V(MT * G_ZV / 2); p.y = V(MT * G_ZV); p.kcur = V(MT * G_KV); p.vcur = V(MT * G_KV); p.iqr = V(MT * G_IQR); p.ikr = V(MT * G_ID);
-    p.qcur = V(MT * G_QOUT); p.qidx = V(MT * G_IH * G_ID); p.scores = V(QS * (size_t) MB); p.qids = V(QS * G_BUD);
-    p.part = V(QS * G_QCHUNKS * G_QH * (G_QD + 2)); p.XQ = V((MT + 4 * QS) * G_QOUT);
-    if (kv_ram_ && !(std::getenv("STRATA_METAL_KV_GATHER") && std::getenv("STRATA_METAL_KV_GATHER")[0] == '0') && P(lqsa_, "qsa_kv_slots", {}, "qsa_kv_slots")->simd_width == 32) {   // 0: the attention reads RAM
-        p.kcap = std::min((size_t) MB, QS * (G_BUD / 4 + 1));
-        const size_t cells = p.kcap * 4 * G_QKV;
-        p.kq1 = V(cells * G_QD / 4); p.vq1 = V(cells * G_QD / 4); p.ksc1 = V(cells * 2); p.vsc1 = V(cells * 2);
-        p.kflag = H((size_t) MB + 1024); p.kslot = V((size_t) MB + 1024); p.kpage = V(p.kcap); p.kn = V(4); p.kstat = cx_->alloc_shared(64);
-    }
-    p.logits = V(MT * nexp_); p.ids = V(MT * TOPK); p.wts = V(MT * TOPK); p.gsh = V(MT * NFF); p.ush = V(MT * NFF); p.hh = V(MT * NFF);
+    // V: the GPU's own work space.  It lies behind the expert slots, in their block, and holds more experts while the model writes
+    // (xs_lend).  First a round that only counts (real = false), then the block, then the buffers.
+    bool real = false, lent = false;
+    size_t priv = 0;
+    auto V = [&](size_t n) {
+        const size_t at = priv;
+        priv += (4 * n + 255) / 256 * 256;
+        if (!real) return mtl::Buffer();
+        tot += 4 * n;
+        if (lent) { mtl::Buffer v = XS_; v.bias = (size_t) xs_n_ * (2 * cm_.gu_bytes() + cm_.down_bytes()) + at; v.bytes = 4 * n; return v; }
+        mtl::Buffer b = cx_->alloc_private(4 * n);
+        if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", 4 * n); std::exit(4); }
+        return b;
+    };
+    auto H = [&](size_t n) { tot += 4 * n; return real ? cx_->alloc(4 * n) : mtl::Buffer(); };
+    const auto S = [&](size_t n) { tot += n; return real ? cx_->alloc_shared(n) : mtl::Buffer(); };
+    const auto U = [&](size_t n) { tot += n; if (!real) return mtl::Buffer(); mtl::Buffer b = cx_->alloc_private(n, true); if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", n); std::exit(4); } return b; };
     p.cpu.init(cm_.fmt(), TOPK, rows);
     std::string why = "no repacked matrices";
     p.dp4a = !packed_.empty() && cx_->pipeline_dot(p.lib, "ml_q8p_dot", 512, p.dot, why) && big_dot_check(why);
-    if (p.dp4a) {
-        pkey_of_[&p.dot] = "pb:ml_q8p_dot";
-        p.xq = V((MT + 7) / 8 * 8 * HC * N / 4);
-        p.xqs = V((MT + 7) / 8 * 8 * HC * N / 32);
-    }
+    if (p.dp4a) pkey_of_[&p.dot] = "pb:ml_q8p_dot";
     const size_t gb = cm_.gu_bytes(), db = cm_.down_bytes();
     const char* xe = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // copies a turn, fewest picks (held, copied); 0,0,0: all on the CPU
     if (xe) std::sscanf(xe, "%d,%d,%d", &p.xup, &p.xmin, &p.xumin);
@@ -147,13 +151,47 @@ void Window::big_init(int rows) {
         pkey_of_[&p.q4] = "pb:ml_q4_dot";
         p.score.assign((size_t) G_NL * nexp_, 0.0f);
         p.left.resize(MT * TOPK);
-        const auto S = [&](size_t n) { tot += n; return cx_->alloc_shared(n); };
+    }
+    const auto make = [&] {
+    tot = priv = 0;
+    for (auto& g : p.g) {
+        g.R = H(MT * HC * N);
+        if (ple_on_) { g.emb = S(4 * MT * N); g.emb1 = S(4 * MT * N); }
+        g.cx = S(2 * MT * N); g.cy = S(2 * MT * N);
+        g.vx = U(2 * MT * N); g.vy = U(2 * MT * N); g.vi = U(4 * MT * TOPK); g.vw = U(4 * MT * TOPK);
+        g.ci = S(4 * MT * TOPK); g.cw = S(4 * MT * TOPK);
+        g.inj[0] = V(MT * HC); g.inj[1] = V(MT * HC); g.ys = V(MT * N); g.sgv = V(MT);
+    }
+    if (ple_on_) { p.hist = V((size_t) G_HCD * strata::kernels::NG_HIST); p.normW = H(MT * G_HCD); p.pkey = V(MT * G_HCD); p.pval = V(MT * N); p.keyn = V(MT * G_HCD); p.qn = V(MT * G_HCD); p.gated = V(MT * G_HCD); }
+    p.bo = V(MT * N); p.xn = V(MT * std::max((size_t) HC * N, XW)); p.big = std::getenv("STRATA_METAL_EXPERT_CHECK") ? H(MT * (size_t) std::max({HC * N, G_CONV, G_QFULL, XC * N})) : V(MT * (size_t) std::max({HC * N, G_CONV, G_QFULL, XC * N}));
+    p.lo = V(MT * LR); p.mixed = V(MT * N); p.z = V(MT * G_ZV); p.al = V(MT * G_HV); p.be = V(MT * G_HV);
+    p.gqn = V(MT * G_HK * G_SS); p.gkn = V(MT * G_HK * G_SS); p.gvc = V(MT * G_ZV); p.ggb = V(MT * G_HV * 2); p.gkq = V(MT * G_HK);
+    p.go = V(MT * G_ZV); p.yh = V(MT * G_ZV / 2); p.y = V(MT * G_ZV); p.kcur = V(MT * G_KV); p.vcur = V(MT * G_KV); p.iqr = V(MT * G_IQR); p.ikr = V(MT * G_ID);
+    p.qcur = V(MT * G_QOUT); p.qidx = V(MT * G_IH * G_ID); p.scores = V(QS * (size_t) MB); p.qids = V(QS * G_BUD);
+    p.part = V(QS * G_QCHUNKS * G_QH * (G_QD + 2)); p.XQ = V((MT + 4 * QS) * G_QOUT);
+    if (kv_ram_ && !(std::getenv("STRATA_METAL_KV_GATHER") && std::getenv("STRATA_METAL_KV_GATHER")[0] == '0') && P(lqsa_, "qsa_kv_slots", {}, "qsa_kv_slots")->simd_width == 32) {   // 0: the attention reads RAM
+        p.kcap = std::min((size_t) MB, QS * (G_BUD / 4 + 1));
+        const size_t cells = p.kcap * 4 * G_QKV;
+        p.kq1 = V(cells * G_QD / 4); p.vq1 = V(cells * G_QD / 4); p.ksc1 = V(cells * 2); p.vsc1 = V(cells * 2);
+        p.kflag = H((size_t) MB + 1024); p.kslot = V((size_t) MB + 1024); p.kpage = V(p.kcap); p.kn = V(4); p.kstat = S(64);
+    }
+    p.logits = V(MT * nexp_); p.ids = V(MT * TOPK); p.wts = V(MT * TOPK); p.gsh = V(MT * NFF); p.ush = V(MT * NFF); p.hh = V(MT * NFF);
+    if (p.dp4a) {
+        p.xq = V((MT + 7) / 8 * 8 * HC * N / 4);
+        p.xqs = V((MT + 7) / 8 * 8 * HC * N / 32);
+    }
+    if (p.xs) {
         for (auto& g : p.g) {
             g.xq = V(MT * N / 4); g.xqs = V(MT * N / 16);
             g.xt = S(20 * (size_t) (p.xcap / 32 + nexp_)); g.xtok = S(4 * (size_t) p.xcap); g.xmap = S(4 * MT * TOPK); g.xg = S(80);
-            g.vt = U(g.xt.bytes); g.vtok = U(g.xtok.bytes); g.vmap = U(g.xmap.bytes); g.vg = U(80);
+            if (real) { g.vt = U(g.xt.bytes); g.vtok = U(g.xtok.bytes); g.vmap = U(g.xmap.bytes); g.vg = U(80); }
         }
     }
+    };
+    make();
+    lent = p.xs && !(std::getenv("STRATA_METAL_EXPERT_LEND") && std::getenv("STRATA_METAL_EXPERT_LEND")[0] == '0') && xs_alloc(priv, tot);
+    real = true;
+    make();
     if (!wx.empty()) std::fprintf(stderr, "strata metal: the prompt's routed experts stay on the CPU (%s)\n", wx.c_str());
     std::fprintf(stderr, "strata metal: 8-bit dot products for the prompt: %s\n", p.dp4a ? "on" : ("off (" + why + ")").c_str());
     std::fprintf(stderr, "strata metal: prompts in groups of %d tokens (%.0f MB of buffers), set up in %.0f ms\n", rows, tot / 1e6, now_ms() - t0);
@@ -295,7 +333,7 @@ void Window::big_split(int l, int gi) {
         xs_.place(pr, s);
         for (int k = 0; k < 3; ++k) {
             const mtl::Buffer& w = p.xw[(size_t) (3 * l + k)];
-            p.cp.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + (size_t) e * p.xpart, ((size_t) k * S + (size_t) s) * p.xpart, p.xpart});
+            p.cp.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + (size_t) e * p.xpart, ((size_t) s * 3 + (size_t) k) * p.xpart, p.xpart});
         }
         ++ncp;
         mine.push_back(e);
@@ -312,7 +350,7 @@ void Window::big_split(int l, int gi) {
         row[(size_t) e] = (int) at;
         g.uses[s] = 1;
         for (int c = 0; c < n[(size_t) e]; c += 32)
-            t[nt++] = {{(uint32_t) (s * P16), (uint32_t) ((S + s) * P16), (uint32_t) ((2 * S + s) * P16)}, at + (uint32_t) c, (uint32_t) std::min(32, n[(size_t) e] - c)};
+            t[nt++] = {{(uint32_t) (3 * s * P16), (uint32_t) ((3 * s + 1) * P16), (uint32_t) ((3 * s + 2) * P16)}, at + (uint32_t) c, (uint32_t) std::min(32, n[(size_t) e] - c)};
         did += n[(size_t) e];
         at += (uint32_t) n[(size_t) e];
         while (at % 8) tok[at++] = 0;

@@ -262,6 +262,16 @@ public:
     // write anything at_cut(s) touches.
     double run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
                          void (*at_cut)(void*, int), void* user);
+    // The passes of run_graph_seg / run_graph_turns wait for each other: for graphs that keep their data in untracked buffers.
+    // in at_cut (any thread, once is enough): the host's result comes within half a second, so the GPU may go from waiting to watching for it
+    void open_turn();
+    const std::function<bool()>* turn_ready = nullptr;   // asked while run_graph_seg waits for a turn: true = the host has the GPU's part already, before the event
+    bool watches();              // false: open_turn would let the GPU go on before the result is there
+    void pass_fences(bool on);
+    // Called by run_graph_seg after the last host turn, while the GPU does the rest: prepare_graph_seg may encode the graph that is
+    // expected next (back: what end_sync will ask for).  The next run_graph_seg takes it if its graph is that one, to the last byte.
+    std::function<void()> after_turns;
+    void prepare_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits, const std::vector<Span>& back);
 
     // The same handshake for turns that overlap: cuts and waits ascending, waits[s] >= cuts[s], and any number of later cuts may lie before
     // waits[s].  The GPU goes on with other work while the host runs its turns, one after another in the order of the cuts.  (The GPU's
@@ -295,8 +305,10 @@ public:
     // of a bench that runs the block's kernels alone.  kMaxCuts is a cap, not a geometry: hy4-flash decode uses 41.
     static constexpr int kMaxCuts = 64;
     struct SegTiming {
-        double encode_ms = 0, spin_ms = 0, cut_ms = 0, commit_ms = 0, wait_ms = 0, gpu_ms = 0;
-        uint64_t n_cb = 0, n_enc = 0, n_cut = 0, n_dis = 0, n_dis_plain = 0;
+        double encode_ms = 0, spin_ms = 0, cut_ms = 0, commit_ms = 0, wait_ms = 0, gpu_ms = 0, ahead_ms = 0;
+        uint64_t n_early = 0;   // the turns begun before their event
+        uint64_t looks = 0, n_look = 0, n_out = 0;   // the GPU's looks at the host's flag, the turns with a watch, the watches that ran out
+        uint64_t n_ready = 0, n_cb = 0, n_enc = 0, n_cut = 0, n_dis = 0, n_dis_plain = 0;
         double spin_at[kMaxCuts] = {};   ///< spin before cut s, summed over the calls
         double cut_at[kMaxCuts] = {};    ///< the at_cut body at cut s, summed over the calls
         uint64_t n_at[kMaxCuts] = {};    ///< how many calls reached cut s (the divisor for the two above)
