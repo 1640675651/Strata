@@ -561,14 +561,27 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
                A::B(W_, TN(b + "attn_k_norm.weight").offset), A::B(W_, TN(b + "indexer.q_norm.weight").offset), A::B(W_, TN(b + "indexer.k_norm.weight").offset),
                A::B(cs_), A::B(p.qcur), A::B(p.qidx), A::B(kq_[qi]), A::B(vq_[qi]), A::B(ksc_[qi]), A::B(vsc_[qi]), A::B(tail_[qi]), A::B(dead_[qi]),
                A::B(pooled_[qi]), A::V(a), A::B(mrope_)}, G_QPREP, uT, 256);
+            static const bool fast_attn = !(std::getenv("STRATA_METAL_PROMPT_ATTN") && std::getenv("STRATA_METAL_PROMPT_ATTN")[0] == '0');   // 0: qsa_attn, as decode
             for (int s = 0; s < T; s += p.QS) {   // the selection and the attention, QS tokens at a time
                 const int ns = std::min(p.QS, T - s);
                 QsaArgs as{(uint32_t) (pos0 + s), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
                 if (pos0 + s + ns > G_BUD)
-                    D(P(lqsa_, "qsa_score_t", {}, "qsa_score_t"), "qsa select",
+                    D(P(lqsa_, "qsa_score_p", {}, "qsa_score_p"), "qsa scores",
                       {A::B(p.qidx, (size_t) s * G_IH * G_ID * 4), A::B(pooled_[qi]), A::B(dead_[qi]), A::B(p.scores), A::V(as)},
-                      (uint32_t) (((pos0 + s + ns) / 4 + 1 + 7) / 8), 1, 256);
+                      (uint32_t) (ns + 3) / 4, (uint32_t) (((pos0 + s + ns) / 4 + 127) / 128 + 1), 128);
                 D(P(lqsa_, "qsa_topk2", {}, "qsa_topk"), "qsa select", {A::B(p.scores), A::B(p.qids), A::V(as)}, (uint32_t) ns, 1, 1024);
+                if (G_QH == 8 * G_QKV && fast_attn) {
+                    const size_t o_pt = (size_t) p.QS * G_QKV * G_BUD * 32;   // the scores, then the values' parts
+                    const uint32_t un = (uint32_t) ns;
+                    D(P(lqsa_, "qsa_attn_s", {}, "qsa_attn_s"), "qsa attention",
+                      {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(kq_[qi]), A::B(ksc_[qi]), A::B(p.qids), A::B(p.part), A::V(as)}, un, G_QKV, 256, (G_BUD + 255) / 256);
+                    D(P(lqsa_, "qsa_attn_p", {}, "qsa_attn_p"), "qsa attention", {A::B(p.part), A::V(as)}, G_QKV, un, 256);
+                    D(P(lqsa_, "qsa_attn_v", {}, "qsa_attn_v"), "qsa attention",
+                      {A::B(p.part), A::B(vq_[qi]), A::B(vsc_[qi]), A::B(p.qids), A::B(p.part, o_pt), A::V(as)}, un, G_QKV, 32, G_BUD / 512);
+                    D(P(lqsa_, "qsa_attn_g", {}, "qsa_attn_g"), "qsa attention",
+                      {A::B(p.part, o_pt), A::B(p.big, (size_t) s * G_QFULL * 4), A::B(p.XQ, (size_t) s * G_QOUT * 4), A::V(as)}, un * G_QH / 4, 1, 256);
+                    continue;
+                }
                 D(P(lqsa_, "qsa_attn", {}, "qsa_attn"), "qsa attention",
                   {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(kq_[qi]), A::B(vq_[qi]), A::B(ksc_[qi]), A::B(vsc_[qi]), A::B(p.qids), A::B(p.part), A::V(as)},
                   G_QCHUNKS, G_QKV, 256, (uint32_t) ns);

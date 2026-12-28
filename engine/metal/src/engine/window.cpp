@@ -4501,11 +4501,12 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
         cp(ghist_[hs][i], hs ? o.gh1[i] : o.gh0[i], ghist_[hs][i].bytes);
     }
     }
+    const size_t kvc = (cells + 3) / 4 * 4;   // whole pages (qsa.metal KV_ROW)
     for (size_t j = 0; j < kq_.size(); ++j) {
-        cp(kq_[j], o.kq[j], cells * G_QKV * G_QD);
-        cp(vq_[j], o.vq[j], cells * G_QKV * G_QD);
-        cp(ksc_[j], o.ksc[j], cells * G_QKV * 8);
-        cp(vsc_[j], o.vsc[j], cells * G_QKV * 8);
+        cp(kq_[j], o.kq[j], kvc * G_QKV * G_QD);
+        cp(vq_[j], o.vq[j], kvc * G_QKV * G_QD);
+        cp(ksc_[j], o.ksc[j], kvc * G_QKV * 8);
+        cp(vsc_[j], o.vsc[j], kvc * G_QKV * 8);
         cp(pooled_[j], o.pooled[j], ((cells + 3) / 4 + 2) * G_ID * 2);
         if (kv_only) continue;
         cp(tail_[j], o.tail[j], tail_[j].bytes);

@@ -47,6 +47,9 @@
 #define QBUDGET 2051
 #endif
 #define QCH 64
+// the row of (cell, kv head) in the K/V caches: the 4 cells of a page (a block the indexer picks) lie together per kv head, so that neighbouring
+// threads share cache lines (interleaved kv heads: the prompt's q.k 1.5x slower on a Radeon).  A page's 4 * QKV rows stay the page's own.
+#define KV_ROW(cell, g) ((uint(cell) & ~3u) * QKV + uint(g) * 4u + (uint(cell) & 3u))
 
 #ifndef STRATA_XH16_DECL
 #define STRATA_XH16_DECL
@@ -208,7 +211,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
         const uint wcell = qsa_ring_mask ? (cell & qsa_ring_mask)
                          : ((qsa_rows && a.max_cells > 0u && a.max_cells <= 1024u) ? (cell % a.max_cells) : cell);
-        const uint rowi = wcell * QKV + uint(h);
+        const uint rowi = KV_ROW(wcell, uint(h));
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
     } else {
@@ -414,7 +417,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         const int c = i >> 2, sb = i & 3;
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : 0;
         if (sb == 0) cid[c] = id;
-        const uint rowi = uint(id) * QKV + uint(g);
+        const uint rowi = KV_ROW(id, g);
         ks[c][sb] = float(ksc[rowi * 4 + sb]);
         vs[c][sb] = float(vsc[rowi * 4 + sb]);
     }
@@ -422,7 +425,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane loads two coalesced char4 vectors (0..127 and 128..255)
     const int ksb0 = lane >> 4, ksb1 = 2 + (lane >> 4);
     for (int c = sg; c < nc; c += 8) {
-        const uint rowi = uint(cid[c]) * QKV + uint(g);
+        const uint rowi = KV_ROW(cid[c], g);
         device const char* kr = kq + rowi * QD;
         const float4 k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
         const float4 k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
@@ -462,10 +465,10 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     int c = 0;
     for (; c + 3 < nc; c += 4) {
-        const uint r0 = uint(cid[c]) * QKV + uint(g);
-        const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
-        const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
-        const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
+        const uint r0 = KV_ROW(cid[c], g);
+        const uint r1 = KV_ROW(cid[c + 1], g);
+        const uint r2 = KV_ROW(cid[c + 2], g);
+        const uint r3 = KV_ROW(cid[c + 3], g);
         const float v0 = float(vq[r0 * QD + tid]) * vs[c][vsb];
         const float v1 = float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
         const float v2 = float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
@@ -479,7 +482,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         }
     }
     for (; c < nc; ++c) {
-        const uint rowi = uint(cid[c]) * QKV + uint(g);
+        const uint rowi = KV_ROW(cid[c], g);
         const float v = float(vq[rowi * QD + tid]) * vs[c][vsb];
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }

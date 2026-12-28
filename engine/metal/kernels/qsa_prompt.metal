@@ -49,7 +49,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     for (int c = lane; c < QCH; c += 32) {
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
         cid[c] = id;
-        for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 4 + j] : half(0.0f);
+        for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(KV_ROW(id, g)) * 4 + j] : half(0.0f);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (qsa_stop == 1) { if (lane < HPG) { pp[lane * (QD + 2) + QD] = 1.0f; pp[lane * (QD + 2) + QD + 1] = 1.0f; } return; }
@@ -71,7 +71,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const int k = k0 + ix[0], id = cid[ix[1]];
                     // the row is clamped and the select is on the value: a select with the device load in the arm
                     // loses the threadgroup on the M1 (macOS 26, measured); the discarded value cannot matter
-                    const uint row = uint(max(id, 0)) * QKV + g;
+                    const uint row = KV_ROW(max(id, 0), g);
                     const float v = float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]);
                     rk[i] = id >= 0 ? half(v) : half(0.0f);
                 }
@@ -82,7 +82,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 const int k = k0 + ix[0], c = ix[1], id = cid[c];
                 half4 w = half4(0.0h);
                 if (id >= 0) {
-                    const uint row = uint(id) * QKV + g;
+                    const uint row = KV_ROW(id, g);
                     const char4 q4 = *(device const char4*)(kq + row * QD + k);
                     w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
                 }
@@ -128,7 +128,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
                     const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                     const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
-                    const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in the S fill above
+                    const uint row = KV_ROW(max(id, 0), g);   // clamped, as in the S fill above
                     const float v = float(vq[row * QD + d]) * float(vs[c][d >> 6]);
                     rv[i] = id >= 0 ? half(v) : half(0.0f);
                 }
@@ -206,7 +206,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const int c = cb + i / QD, d = i - (i / QD) * QD, id = cid[c];
                     half4 w = half4(0.0h);
                     if (id >= 0) {
-                        const uint row = uint(id) * QKV + uint(g);
+                        const uint row = KV_ROW(id, g);
                         const char4 q4 = *(device const char4*)(kq + row * QD + d);
                         w = half4(float4(q4) * float(ksc[row * 4 + (d >> 6)]));
                     }
@@ -217,7 +217,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const int c = cb + i / QD, d = i - (i / QD) * QD, id = cid[c];
                     half x = half(0.0f);
                     if (id >= 0) {
-                        const uint row = uint(id) * QKV + uint(g);
+                        const uint row = KV_ROW(id, g);
                         x = half(float(kq[row * QD + d]) * float(ksc[row * 4 + (d >> 6)]));
                     }
                     ks[i] = x;
@@ -273,7 +273,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 const int c = i / 64, d = dBase + (i & 63), id = cid[c];
                 half x = half(0.0f);
                 if (id >= 0) {
-                    const uint row = uint(id) * QKV + uint(g);
+                    const uint row = KV_ROW(id, g);
                     x = half(float(vq[row * QD + d]) * float(vsc[row * 4 + (d >> 6)]));
                 }
                 vs[i] = x;
@@ -344,7 +344,7 @@ kernel void qsa_attn_sg(device const half* qh [[buffer(0)]], device const char* 
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
         if (sb == 0) cid[c] = id;
         if (id >= 0) {
-            const uint row = uint(id) * QKV + uint(g);
+            const uint row = KV_ROW(id, g);
             ks[c][sb] = ksc[row * 4 + sb];
             vs[c][sb] = vsc[row * 4 + sb];
         } else {
@@ -365,7 +365,7 @@ kernel void qsa_attn_sg(device const half* qh [[buffer(0)]], device const char* 
                 const int cc = it >> 3, d4 = (it & 7) << 2, c = c_sg + cc, id = cid[c];
                 half4 w = half4(0.0h);
                 if (id >= 0) {
-                    const uint row = uint(id) * QKV + uint(g);
+                    const uint row = KV_ROW(id, g);
                     const char4 q4 = *(device const char4*)(kq + row * QD + k0 + d4);
                     w = half4(q4) * ks[c][sb];
                 }
@@ -416,7 +416,7 @@ kernel void qsa_attn_sg(device const half* qh [[buffer(0)]], device const char* 
                 const int cc = it >> 3, d4 = (it & 7) << 2, c = cs + cc, id = cid[c];
                 half4 w = half4(0.0h);
                 if (id >= 0) {
-                    const uint row = uint(id) * QKV + uint(g);
+                    const uint row = KV_ROW(id, g);
                     const char4 q4 = *(device const char4*)(vq + row * QD + d0 + d4);
                     w = half4(q4) * vs[c][sb];
                 }
@@ -675,7 +675,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
         if (tid < QCH) {
             const int id = tid < nc ? ids[t * QBUDGET + c0 + tid] : -1;
             cid[tid] = id;
-            vs[tid] = id >= 0 ? float(vsc[(uint(id) * QKV + g) * 4 + sg * 0]) : 0.0f;   // (per-simdgroup scale below)
+            vs[tid] = id >= 0 ? float(vsc[(KV_ROW(id, g)) * 4 + sg * 0]) : 0.0f;   // (per-simdgroup scale below)
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // S partial over this simdgroup's 64 dims
@@ -691,7 +691,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                     for (uint16_t i = 0; i < rk.get_capacity(); ++i) {
                         const auto ix = rk.get_multidimensional_index(i);
                         const int k = k0 + ix[0], id = cid[ix[1]];
-                        const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in qsa_attn_mm
+                        const uint row = KV_ROW(max(id, 0), g);   // clamped, as in qsa_attn_mm
                         const float v = float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]);
                         rk[i] = id >= 0 ? half(v) : half(0.0f);
                     }
@@ -702,7 +702,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                     const int k = k0 + ix[0], c = ix[1], id = cid[c];
                     half4 w = half4(0.0h);
                     if (id >= 0) {
-                        const uint row = uint(id) * QKV + g;
+                        const uint row = KV_ROW(id, g);
                         const char4 q4 = *(device const char4*)(kq + row * QD + k);
                         w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
                     }
@@ -748,7 +748,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
             for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
                 const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                 const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
-                const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in qsa_attn_mm
+                const uint row = KV_ROW(max(id, 0), g);   // clamped, as in qsa_attn_mm
                 const float v = float(vq[row * QD + d]) * float(vsc[row * 4 + sg]);
                 rv[i] = id >= 0 ? half(v) : half(0.0f);
             }
@@ -825,7 +825,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                             const int d = dBase + (i & 63), id = cid[c];
                             half4 w = half4(0.0h);
                             if (id >= 0) {
-                                const uint row = uint(id) * QKV + uint(g);
+                                const uint row = KV_ROW(id, g);
                                 const char4 q4 = *(device const char4*)(kq + row * QD + d);
                                 w = half4(float4(q4) * float(ksc[row * 4 + (d >> 6)]));
                             }
@@ -884,7 +884,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                         const int c = c1 + i / 8, d = int(sg) * 64 + dSub + (i & 7), id = cid[c];
                         half x = half(0.0f);
                         if (id >= 0) {
-                            const uint row = uint(id) * QKV + uint(g);
+                            const uint row = KV_ROW(id, g);
                             x = half(float(vq[row * QD + uint(d)]) * float(vsc[row * 4 + (d >> 6)]));
                         }
                         vs[int(sg) * 64 + i] = x;

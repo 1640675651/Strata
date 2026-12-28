@@ -34,7 +34,7 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
     if (tid < QCH2) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int c = sg; c < nc; c += 8) {
-        const uint rowi = uint(cid[c]) * QKV + uint(g);
+        const uint rowi = KV_ROW(cid[c], g);
         device const char4* kr = (device const char4*)(kq + rowi * QD + lane * 8);
         const char4 k0 = kr[0], k1 = kr[1];
         const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
@@ -66,7 +66,7 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
         for (int c = 0; c < 8; ++c) {
             v[c] = 0.0f;
             if (c < m) {
-                const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
+                const uint rowi = KV_ROW(cid[cb + c], g);
                 v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
             }
         }
@@ -267,7 +267,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads HG * hgrp .. + HG
         const int c = 32 * half_ + lane;
         if (c < nc) {
-            const uint rowi = uint(cid[c]) * QKV + uint(g);
+            const uint rowi = KV_ROW(cid[c], g);
             device const char4* kr = (device const char4*)(kq + rowi * QD);
             float dd[HG];
             for (int j = 0; j < HG; ++j) dd[j] = 0.0f;
@@ -310,7 +310,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         for (int c = 0; c < 8; ++c) {
             v[c] = 0.0f;
             if (c < m) {
-                const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
+                const uint rowi = KV_ROW(cid[cb + c], g);
                 v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
             }
         }
@@ -474,5 +474,143 @@ kernel void qsa_topk_merge(device const float* scores [[buffer(0)]], device cons
         const uint b = uint(cd[j]);
         for (uint c = 0; c < take; ++c) out[off + c] = int(4 * b + c);
     }, sgs, sgs2, tid, sg, lane);
+}
+#endif
+
+// qsa_score_t for a prompt's many rows on a GPU of 32 lanes (Radeon): 80-85% of the fp32 peak, qsa_score_t ~13%.  A thread has one block and 4
+// rows x 4 heads in registers, so nothing is added up across lanes.  The rows are the same for the whole threadgroup and read through `constant`:
+// scalar loads.  grid (rows / 4, blocks / 128 + 1), 128 threads; the last threadgroup of a column does the rows' tail blocks (the dead key).
+// The terms are added in another order than in qsa_score_t: the scores differ in the last bits.
+kernel void qsa_score_p(constant float4* qidx [[buffer(0)]], device const uint4* pooled [[buffer(1)]], constant float4* dead [[buffer(2)]],
+                        device float* scores [[buffer(3)]], constant QsaArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint3 ng [[threadgroups_per_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    enum { RW = 4, NQ = RW * IH, KV = ID / 4 };
+    const uint last = (a.pos0 + a.n_tok) >> 2, b = tg.y * 128 + t, r0 = tg.x * RW, stride = a.max_cells / 4 + 2;
+    threadgroup float part[NQ][8];
+    if (tg.y + 1 == ng.y) {
+        const uint q = t >> 3, i = t & 7;
+        float d = 0.0f;
+        for (uint k = 0; k < KV / 8; ++k) d += dot(qidx[(r0 * IH + q) * KV + i * (KV / 8) + k], dead[i * (KV / 8) + k]);
+        part[q][i] = d;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint row = r0 + t, n_kv = a.pos0 + row + 1;
+        if (t >= RW || row >= a.n_tok) return;
+        float s = 0.0f;
+        for (uint h = 0; h < IH; ++h) {
+            float x = 0.0f;
+            for (uint j = 0; j < 8; ++j) x += part[t * IH + h][j];
+            s += max(x, 0.0f);
+        }
+        scores[row * stride + (n_kv >> 2)] = (n_kv & 3) != 0 ? s + 1e9f : s;
+        return;
+    }
+    if (b >= last) return;   // no row reads the pooled table from there on
+    float s[NQ];
+    for (uint q = 0; q < NQ; ++q) s[q] = 0.0f;
+    for (uint k = 0; k < KV / 2; ++k) {   // 8 values
+        const uint4 u = pooled[b * (KV / 2) + k];
+        const float4 p[2] = {float4(as_type<half4>(u.xy)), float4(as_type<half4>(u.zw))};
+        for (uint q = 0; q < NQ; q += 8) {
+            float4 w[8][2];
+            for (uint i = 0; i < 8; ++i) { w[i][0] = qidx[(r0 * IH + q + i) * KV + 2 * k]; w[i][1] = qidx[(r0 * IH + q + i) * KV + 2 * k + 1]; }
+            for (uint z = 0; z < 2; ++z) for (uint e = 0; e < 4; ++e) for (uint i = 0; i < 8; ++i) s[q + i] = fma(w[i][z][e], p[z][e], s[q + i]);
+        }
+    }
+    for (uint i = 0; i < RW; ++i) {
+        const uint row = r0 + i;
+        if (row < a.n_tok && b < (a.pos0 + row + 1) >> 2) scores[row * stride + b] = max(s[4 * i], 0.0f) + max(s[4 * i + 1], 0.0f) + max(s[4 * i + 2], 0.0f) + max(s[4 * i + 3], 0.0f);
+    }
+}
+
+// The attention of a prompt's rows on a GPU of 32 lanes (Radeon), 8 query heads a kv head: 2.3x qsa_attn + qsa_merge.  Nothing is added up across
+// lanes; what a whole simdgroup shares (q, then p, and the cells' ids) is read through `constant`: scalar loads.  The tokens are the fastest grid
+// axis: neighbours pick mostly the same cells, so their K and V come from the cache.
+#if QH / QKV == 8
+#define QPC 512   // cells of a part of the value step
+// q.k / 16 -> S [t][kv head][cell][8 heads]: a thread has one cell and all heads.  grid (T, QKV, cells / 256), 256 threads
+kernel void qsa_attn_s(constant float4* q [[buffer(0)]], device const uint4* kq [[buffer(1)]], device const half4* ksc [[buffer(2)]], constant int* ids [[buffer(3)]],
+                       device float4* S [[buffer(4)]], constant QsaArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.z * 256 + tid, t = tg.x;
+    if (c >= min(a.pos0 + t + 1, uint(QBUDGET))) return;
+    const uint r = KV_ROW(ids[t * QBUDGET + c], tg.y), q0 = (t * QH + tg.y * 8) * 64;
+    const float4 sc = float4(ksc[r]);
+    float d[8], e[8];
+    for (uint h = 0; h < 8; ++h) d[h] = 0.0f;
+    for (uint z = 0; z < 4; ++z) {
+        for (uint h = 0; h < 8; ++h) e[h] = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            const uint4 u = kq[r * 16 + z * 4 + i];
+            for (uint j = 0; j < 4; ++j) {
+                const float4 k = float4(as_type<char4>(u[j]));
+                float4 v[8];
+                for (uint h = 0; h < 8; ++h) v[h] = q[q0 + h * 64 + z * 16 + i * 4 + j];
+                for (uint x = 0; x < 4; ++x) for (uint h = 0; h < 8; ++h) e[h] = fma(v[h][x], k[x], e[h]);
+            }
+        }
+        for (uint h = 0; h < 8; ++h) d[h] = fma(e[h], sc[z], d[h]);
+    }
+    device float4* o = S + ((t * QKV + tg.y) * QBUDGET + c) * 2;
+    o[0] = float4(d[0], d[1], d[2], d[3]) * 0.0625f;
+    o[1] = float4(d[4], d[5], d[6], d[7]) * 0.0625f;
+}
+// softmax over a row's cells, in place.  grid (QKV, T), 256 threads
+kernel void qsa_attn_p(device float4* S [[buffer(0)]], constant QsaArgs& a [[buffer(1)]], uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    enum { NV = (QBUDGET + 255) / 256 };
+    const uint w = min(a.pos0 + tg.y + 1, uint(QBUDGET));
+    device float4* s = S + (tg.y * QKV + tg.x) * QBUDGET * 2;
+    threadgroup float4 M[8][2], L[8][2];
+    float4 m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f}, v[NV][2];
+    uint n = 0;
+    for (uint c = tid; c < w; c += 256, ++n) for (uint i = 0; i < 2; ++i) { v[n][i] = s[2 * c + i]; m[i] = max(m[i], v[n][i]); }
+    for (uint i = 0; i < 2; ++i) { m[i] = simd_max(m[i]); if (lane == 0) M[sg][i] = m[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < 2; ++i) for (uint g = 0; g < 8; ++g) m[i] = max(m[i], M[g][i]);
+    for (uint k = 0; k < n; ++k) for (uint i = 0; i < 2; ++i) { v[k][i] = exp(v[k][i] - m[i]); l[i] += v[k][i]; }
+    for (uint i = 0; i < 2; ++i) { l[i] = simd_sum(l[i]); if (lane == 0) L[sg][i] = l[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < 2; ++i) { l[i] = 0.0f; for (uint g = 0; g < 8; ++g) l[i] += L[g][i]; l[i] = 1.0f / l[i]; }
+    for (uint k = 0; k < n; ++k) for (uint i = 0; i < 2; ++i) s[2 * (tid + 256 * k) + i] = v[k][i] * l[i];
+}
+// p.v over a part of the cells -> part [part][t][QH][QD]: a thread has 8 dimensions of all heads.  grid (T, QKV, QBUDGET / QPC), 32 threads
+kernel void qsa_attn_v(constant float4* P [[buffer(0)]], device const uint2* vq [[buffer(1)]], constant half4* vsc [[buffer(2)]], constant int* ids [[buffer(3)]],
+                       device float4* part [[buffer(4)]], constant QsaArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint t = tg.x, w = min(a.pos0 + t + 1, uint(QBUDGET)), c0 = tg.z * QPC, c1 = tg.z + 1 == QBUDGET / QPC ? w : min(w, c0 + QPC);
+    constant float4* p = P + (t * QKV + tg.y) * QBUDGET * 2;
+    constant int* id = ids + t * QBUDGET;
+    float4 y[2][8];
+    for (uint n = 0; n < 2; ++n) for (uint h = 0; h < 8; ++h) y[n][h] = 0.0f;
+    const uint z = tid >> 3;
+    const bool z0 = z & 1, z1 = z & 2;
+    uint c = c0;
+    for (; c + 4 <= c1; c += 4) {
+        uint2 raw[4]; half4 sc[4]; float4 pp[4][2];
+        for (uint j = 0; j < 4; ++j) {
+            const uint r = KV_ROW(id[c + j], tg.y);
+            raw[j] = vq[r * 32 + tid]; sc[j] = vsc[r]; pp[j][0] = p[2 * (c + j)]; pp[j][1] = p[2 * (c + j) + 1];
+        }
+        for (uint j = 0; j < 4; ++j) {
+            const float4 s4 = float4(sc[j]);
+            const float s = select(select(s4.x, s4.y, z0), select(s4.z, s4.w, z0), z1);
+            for (uint n = 0; n < 2; ++n) {
+                const float4 v = float4(as_type<char4>(raw[j][n])) * s;
+                for (uint x = 0; x < 4; ++x) for (uint h = 0; h < 8; ++h) y[n][h][x] = fma(pp[j][h >> 2][h & 3], v[x], y[n][h][x]);
+            }
+        }
+    }
+    for (; c < c1; ++c) {
+        const uint r = KV_ROW(id[c], tg.y);
+        const uint2 raw = vq[r * 32 + tid];
+        const float s = float(vsc[r][z]);
+        for (uint n = 0; n < 2; ++n) { const float4 v = float4(as_type<char4>(raw[n])) * s; for (uint h = 0; h < 8; ++h) y[n][h] = fma(float4(p[2 * c + (h >> 2)][h & 3]), v, y[n][h]); }
+    }
+    for (uint n = 0; n < 2; ++n) for (uint h = 0; h < 8; ++h) part[((tg.z * a.n_tok + t) * QH + tg.y * 8 + h) * 64 + tid * 2 + n] = y[n][h];
+}
+// the parts together, * sigmoid(gate) -> [t][QH][QD].  a thread a float4: grid (T * QH / 4), 256 threads
+kernel void qsa_attn_g(device const float4* part [[buffer(0)]], device const float4* qfull [[buffer(1)]], device float4* out [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    float4 s = part[i];
+    for (uint k = 1; k < QBUDGET / QPC; ++k) s += part[k * a.n_tok * QH * 64 + i];
+    out[i] = s * (1.0f / (1.0f + exp(-qfull[(i >> 6) * 128 + 64 + (i & 63)])));
 }
 #endif

@@ -36,7 +36,7 @@ kernel void qsa_attn_b(device const float* qcur [[buffer(0)]], device const char
         for (int b = 0; b < NS; ++b) {
             const int c = cb + 8 * b;
             if (c < nc) {
-                const uint rowi = uint(cid[c]) * QKV + uint(g);
+                const uint rowi = KV_ROW(cid[c], g);
                 device const char* kr = kq + rowi * QD;
                 scl[b] = float(ksc[rowi * 4 + (lane >> 3)]);
                 for (int i = 0; i < 8; ++i) kv[b][i] = float(kr[lane * 8 + i]);
@@ -78,7 +78,7 @@ kernel void qsa_attn_b(device const float* qcur [[buffer(0)]], device const char
         float v[NB];
         for (int b = 0; b < NB; ++b)
             if (cb + b < nc) {
-                const uint rowi = uint(cid[cb + b]) * QKV + uint(g);
+                const uint rowi = KV_ROW(cid[cb + b], g);
                 v[b] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
             }
         for (int b = 0; b < NB; ++b)
