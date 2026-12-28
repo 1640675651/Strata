@@ -547,7 +547,8 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | `STRATA_VERIFY_LEAN` | On | Decode graph without unanswered nodes; `=0` off |
 | `STRATA_FILL_SERIAL=1` | Off | The old serial expert-cache fill (the pipelined fill is the default) |
 | `STRATA_MMVQ_A2=0`, `STRATA_MMVQ_WIDE_32=0` | On | Restore the older matvec kernels |
-| `STRATA_MMVQ_LARGE_GRF` | On for Arc A-series | 256 registers per thread for the 2-8 column wide kernels |
+| `STRATA_MMVQ_LARGE_GRF` | On for Arc A-series and Xe-LPG | 256 registers per thread for the 2-8 column wide kernels |
+| `STRATA_GR_LARGE_GRF` | On for Arc A-series and Xe-LPG | 256 registers per thread for the sliced hyper-connection down kernel and the multi-token up kernel ([Xe-LPG](INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3)) |
 | `STRATA_Q6_PLANAR` | On | Q6_K output head and MTP head as planes (same bytes) |
 | `STRATA_ATTN_RS` | 2 | QSA prompt attention probability layout (bit-exact variants) |
 | `STRATA_IQ3S_WIDE=1` | Off | Wide kernel for dense IQ3_S matrices: neutral on one B70 (decode -0.3%), the author reports gains on two cards |

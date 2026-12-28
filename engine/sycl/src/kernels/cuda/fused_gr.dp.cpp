@@ -18,6 +18,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "strata/intel_xe_lpg.hpp"
 #include "../../qwen4_bmg.hpp"
 #include "../../qwen4_hc.hpp"
 #include "strata/workload_trace.hpp"
@@ -876,7 +877,7 @@ bool gr_large_grf(sycl::queue* q) {
     static const bool v = [q] {
         const char* e = std::getenv("STRATA_GR_LARGE_GRF");
         if (e != nullptr) return std::atoi(e) != 0;
-        return strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist;
+        return strata::intel_gpu_large_grf_default(q->get_device());   // Arc A-series and Xe-LPG (strata/intel_xe_lpg.hpp)
     }();
     return v;
 }
