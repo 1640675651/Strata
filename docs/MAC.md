@@ -1,7 +1,8 @@
 # Strata on a Mac (Apple Silicon, Metal)
 
 This page is for people with an Apple Silicon Mac (M1 or newer). Strata runs there on its own Metal engine: the NVIDIA kernels
-are replaced by Metal ones (`metal/`), and the host code and the server are the PC's. Intel Macs cannot run it.
+are replaced by Metal ones (`metal/`), and the host code and the server are the PC's. Intel Macs cannot run the released packages; an
+Intel Mac with a Radeon GPU has an experimental source build: [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md).
 
 > **On this page:** [What you need](#what-you-need) · [Install](#install) · [Defaults](#defaults-and-options) ·
 > [Gyro](#gyro-s-and-gyro-m-agentionais-trellis-experts) · [Measured](#measured-m5-max-128-gb) · [Limits](#limits-this-version) ·
