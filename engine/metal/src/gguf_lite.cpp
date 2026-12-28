@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace gguf {
@@ -55,27 +56,60 @@ double scalar_num(Reader& r, uint32_t t) {
 }
 }  // namespace
 
-bool File::open(const std::string& p, std::string& err) {
+bool File::open(const std::string& p, std::string& err, bool all_shards) {
     path = p;
-    const int fd = ::open(p.c_str(), O_RDONLY);
-    if (fd < 0) { err = "cannot open " + p; return false; }
-    struct stat st;
-    if (fstat(fd, &st) != 0) { err = "cannot stat " + p; return false; }
-    file_bytes = (size_t)st.st_size;
+    std::vector<std::string> files{p};
+    if (int k = 0, n = 0, len = 0; all_shards && p.size() > 20 && std::sscanf(p.c_str() + p.size() - 20, "-%5d-of-%5d.gguf%n", &k, &n, &len) == 2 && len == 20) {
+        if (k != 1 || n < 1 || n > 999) { err = p + ": give the model's first file (-00001-of-...)"; return false; }
+        files.clear();
+        for (int i = 1; i <= n; ++i) {
+            char t[24];
+            std::snprintf(t, sizeof t, "-%05d-of-%05d.gguf", i, n);
+            files.push_back(p.substr(0, p.size() - 20) + t);
+        }
+    }
     const size_t page = (size_t)getpagesize();
-    map_bytes = (file_bytes + page - 1) / page * page;
-    map = mmap(nullptr, map_bytes, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
+    std::vector<int> fds;
+    std::vector<size_t> at, len;
+    const auto close_all = [&] { for (int fd : fds) ::close(fd); };
+    for (const std::string& f : files) {
+        const int fd = ::open(f.c_str(), O_RDONLY);
+        if (fd < 0) { close_all(); err = "cannot open " + f; return false; }
+        fds.push_back(fd);
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) { close_all(); err = "cannot stat " + f; return false; }
+        at.push_back(map_bytes);
+        len.push_back((size_t)st.st_size);
+        file_bytes += (size_t)st.st_size;
+        map_bytes += ((size_t)st.st_size + page - 1) / page * page;
+    }
+    if (files.size() == 1) map = mmap(nullptr, map_bytes, PROT_READ, MAP_SHARED, fds[0], 0);
+    else {   // the range first, then the files into it
+        map = mmap(nullptr, map_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        for (size_t i = 0; i < files.size() && map != MAP_FAILED; ++i)
+            if (mmap((uint8_t*)map + at[i], len[i], PROT_READ, MAP_SHARED | MAP_FIXED, fds[i], 0) == MAP_FAILED) { munmap(map, map_bytes); map = MAP_FAILED; }
+    }
+    close_all();
     if (map == MAP_FAILED) { map = nullptr; err = "mmap failed: " + p; return false; }
-    Reader r{(const uint8_t*)map, (const uint8_t*)map + file_bytes};
-    if (r.get<uint32_t>() != 0x46554747u) { err = "not a GGUF file"; return false; }
-    if (r.get<uint32_t>() != 3) { err = "GGUF version is not 3"; return false; }
+    for (size_t i = 0; i < files.size(); ++i) if (!parse(files[i], at[i], len[i], i == 0, err)) return false;
+    if (const auto n = meta_num.find("split.tensors.count"); files.size() > 1 && n != meta_num.end() && (size_t)n->second != tensors.size()) {
+        err = p + ": the model's files hold " + std::to_string(tensors.size()) + " tensors, not the " + std::to_string((size_t)n->second) + " they should";
+        return false;
+    }
+    return !all_shards || split_merged(err);
+}
+
+bool File::parse(const std::string& p, size_t base, size_t bytes, bool first, std::string& err) {
+    const uint8_t* top = (const uint8_t*)map + base;
+    Reader r{top, top + bytes};
+    if (r.get<uint32_t>() != 0x46554747u) { err = "not a GGUF file: " + p; return false; }
+    if (r.get<uint32_t>() != 3) { err = "GGUF version is not 3: " + p; return false; }
     const uint64_t n_t = r.get<uint64_t>(), n_kv = r.get<uint64_t>();
     uint64_t align = 32;
     for (uint64_t i = 0; i < n_kv && r.ok; ++i) {
         const std::string key = r.str();
         const uint32_t t = r.get<uint32_t>();
-        if (t == 8) meta_str[key] = r.str();
+        if (t == 8) { std::string v = r.str(); if (first) meta_str[key] = std::move(v); }
         else if (t == 9) {
             const uint32_t et = r.get<uint32_t>();
             const uint64_t n = r.get<uint64_t>();
@@ -89,7 +123,7 @@ bool File::open(const std::string& p, std::string& err) {
             }
         } else {
             const double v = scalar_num(r, t);
-            meta_num[key] = v;
+            if (first) meta_num[key] = v;
             if (key == "general.alignment") align = (uint64_t)v;
         }
     }
@@ -104,10 +138,10 @@ bool File::open(const std::string& p, std::string& err) {
         ts.push_back(t);
     }
     if (!r.ok) { err = "truncated GGUF header"; return false; }
-    const uint64_t pos = (uint64_t)(r.p - (const uint8_t*)map);
+    const uint64_t pos = (uint64_t)(r.p - top);
     const uint64_t data = (pos + align - 1) / align * align;
     for (Tensor& t : ts) {
-        t.offset += data;
+        t.offset += base + data;
         uint64_t n = 1;
         for (uint64_t d : t.shape) n *= d;
         uint64_t be = 0, bb = 0;
@@ -116,8 +150,53 @@ bool File::open(const std::string& p, std::string& err) {
             return false;
         }
         t.bytes = n / be * bb;
-        tensors[t.name] = t;
+        if (t.offset + t.bytes > base + bytes) { err = p + " is cut short: " + t.name + " ends behind it"; return false; }
+        if (!tensors.emplace(t.name, t).second) { err = "tensor " + t.name + " is in two of the model's files"; return false; }
     }
+    return true;
+}
+
+bool File::split_merged(std::string& err) {
+    const std::string p = "qwen4exp.";
+    if (const auto a = meta_str.find("general.architecture"); a == meta_str.end() || a->second != "qwen4exp") return true;
+    const auto num = [&](const char* k) { const auto it = meta_num.find(p + k); return it == meta_num.end() ? (uint64_t)0 : (uint64_t)it->second; };
+    const uint64_t inner = num("ssm.inner_size"), state = num("ssm.state_size"), group = num("ssm.group_count"), hc = num("hyper_connection.count"),
+                   lr = num("hyper_connection.low_rank"), blocks = num("block_count"), mtp = num("nextn_predict_layers");
+    struct Part { const char* name; uint64_t rows; };
+    const auto parts = [&](const std::string& kind) -> std::vector<Part> {
+        if (kind == "attn_qkv_gate.weight") return {{"attn_qkv.weight", 2 * state * group + inner}, {"attn_gate.weight", inner}};
+        if (kind == "ssm_beta_alpha.weight") return {{"ssm_beta.weight", state ? inner / state : 0}, {"ssm_alpha.weight", state ? inner / state : 0}};
+        if (kind == "hc_attn_down_inject.weight") return {{"hc_attn_down.weight", lr}, {"hc_attn_inject.weight", hc}};
+        if (kind == "hc_ffn_down_inject.weight") return {{"hc_ffn_down.weight", lr}, {"hc_ffn_inject.weight", hc}};
+        return {};
+    };
+    const auto kind_of = [](const std::string& n) { return n.rfind("blk.", 0) == 0 ? n.substr(n.find('.', 4) + 1) : std::string(); };
+    bool any = false;
+    for (const auto& kv : tensors) any = any || !parts(kind_of(kv.first)).empty();
+    if (!any || mtp >= blocks) return true;
+    std::map<std::string, Tensor> out;
+    for (const auto& kv : tensors) {
+        const Tensor& t = kv.second;
+        if (t.name.rfind("blk.", 0) == 0 && std::strtoull(t.name.c_str() + 4, nullptr, 10) >= blocks - mtp) continue;   // the draft layer
+        const std::string kind = kind_of(t.name);
+        const auto ps = parts(kind);
+        if (ps.empty()) { out.emplace(t.name, t); continue; }
+        if (t.shape.size() != 2 || t.shape[1] == 0 || t.shape[1] != ps[0].rows + ps[1].rows) { err = t.name + " does not have the merged shape its metadata says"; return false; }
+        const uint64_t row = t.bytes / t.shape[1];
+        uint64_t at = t.offset;
+        for (const Part& x : ps) {
+            Tensor s = t;
+            s.name = t.name.substr(0, t.name.size() - kind.size()) + x.name;
+            s.shape[1] = x.rows;
+            s.offset = at;
+            s.bytes = x.rows * row;
+            at += s.bytes;
+            out.emplace(s.name, s);
+        }
+    }
+    tensors = std::move(out);
+    meta_num[p + "block_count"] = (double)(blocks - mtp);
+    meta_num.erase(p + "nextn_predict_layers");
     return true;
 }
 

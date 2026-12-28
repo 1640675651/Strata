@@ -29,10 +29,10 @@ struct Window::BigPrompt {
     // the host hands over up to xup of the layer's busiest experts, into the slots of the least used ones.  The copies run during
     // the turn on a queue of their own, straight from the mapped model file: the Radeon copies beside its kernels at no cost to them.  A slot the
     // other group's running segment reads is never overwritten, and the turn ends after its copies have landed.
-    mtl::Pipeline q4;
+    std::map<int, mtl::Pipeline> xk;                  // ml_x_dot for each of the experts' formats
     bool xs = false;
     int xup = 40, xmin = 8, xumin = 16, xcap = 0;   // copies a turn; a held expert's fewest picks, a copied one's; picks a turn
-    size_t roll = 0, xpart = 0;                                // bytes of a gate (= an up = a down)
+    size_t roll = 0;
     std::vector<float> score;                        // a layer and expert's picks, halved a chunk
     std::vector<int32_t> left;                       // the CPU's picks
     std::vector<mtl::Context::CopyFrom> cp;
@@ -61,10 +61,15 @@ int Window::big_rows() {
     static const int want = [] { const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK"); return e ? std::atoi(e) : 1024; }();
     if (!cpu_moe_ || lp_ || want < 16) return 0;
     if (bp_ == nullptr) {
-        if (!CpuGemm::supported(cm_.fmt().gu_type, cm_.fmt().d_type, N, NFF)) return 0;
+        for (const auto& L : cm_.layers) if (!CpuGemm::supported(L.f.gu_type, L.f.d_type, N, NFF)) return 0;
         for (const auto& [nm, t] : f_.tensors)   // the matrices the kernel reads
-            if (nm.rfind("blk.", 0) == 0 && t.shape.size() == 2 && nm.find("_exps.") == std::string::npos && !q8off_.count(nm) &&
-                t.type != ref::Q8_0 && t.type != ref::BF16 && t.type != ref::F32) return 0;
+            if (nm.rfind("blk.", 0) == 0 && t.shape.size() == 2 && nm.find("_exps.") == std::string::npos && nm.find("_conv1d.") == std::string::npos && !q8off_.count(nm) &&
+                T(nm).type != ref::Q8_0 && T(nm).type != ref::BF16 && T(nm).type != ref::F32) {
+                static bool said = false;
+                if (!said) std::fprintf(stderr, "strata metal: prompts in small groups: %s has type %d, the prompt's kernels read Q8_0, BF16 and F32\n", nm.c_str(), (int) T(nm).type);
+                said = true;
+                return 0;
+            }
         int r = std::min(want, 4096);
         const double kv_gather = kv_ram_ ? 134e6 : 0;   // big_init: kq1 .. vsc1
         if (std::getenv("STRATA_METAL_PROMPT_CHUNK") == nullptr)   // smaller groups (0.61 to 0.66 MB a token) when a long context leaves little VRAM: decoding slows to half once it is full
@@ -78,8 +83,9 @@ int Window::big_rows() {
 void Window::big_map() {
     if (!bp_ || !bp_->xs || xs_n_ == 0) return;
     BigPrompt& p = *bp_;
-    for (const auto& L : cm_.layers) for (const uint8_t* w : {L.gate, L.up, L.down}) {
-        const uintptr_t pg = 16384, a = (uintptr_t) w / pg * pg, z = ((uintptr_t) w + (size_t) nexp_ * p.xpart + pg - 1) / pg * pg;
+    for (const auto& L : cm_.layers) for (int k = 0; k < 3; ++k) {
+        const uint8_t* w = k == 0 ? L.gate : k == 1 ? L.up : L.down;
+        const uintptr_t pg = 16384, a = (uintptr_t) w / pg * pg, z = ((uintptr_t) w + (size_t) nexp_ * (k == 2 ? L.ds : L.gs) + pg - 1) / pg * pg;
         p.xw.push_back(cx_->wrap_map((void*) a, z - a));
     }
     xs_.fill_max = 64;
@@ -95,7 +101,7 @@ void Window::big_fill(const std::vector<ExpertSlots::Swap>& v) {
         const auto& L = cm_.layers[l];
         for (size_t k = 0; k < 3; ++k) {
             const mtl::Buffer& w = p.xw[3 * l + k];
-            c.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + e * p.xpart, ((size_t) x.slot * 3 + k) * p.xpart, p.xpart});
+            c.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + e * (k == 2 ? L.ds : L.gs), xs_off(x.slot) + k * L.gs, k == 2 ? L.ds : L.gs});
         }
     }
     cx_->copy_commit(XS_, c);
@@ -115,7 +121,7 @@ void Window::big_init(int rows) {
     const size_t MT = (size_t) rows, QS = (size_t) p.QS;
     const int MB = (int) max_cells_ / 4 + 2;
     size_t tot = 0;
-    constexpr int XC = 5;   // picks a token the GPU has room for
+    const int XC = std::any_of(cm_.layers.begin(), cm_.layers.end(), [](const auto& L) { return L.f.gu_type != ref::Q4_K || L.f.d_type != ref::Q4_K; }) ? 6 : 5;   // picks a token the GPU has room for (big_split's share)
     const size_t XW = (size_t) XC * (2 * NFF + NFF / 4 + NFF / 16 + N / 4 + N / 16) + 64;   // their work space in p.xn (big_chunk: oq, os, ox, oxs)
     // V: the GPU's own work space.  It lies behind the expert slots, in their block, and holds more experts while the model writes
     // (xs_lend).  First a round that only counts (real = false), then the block, then the buffers.
@@ -126,7 +132,7 @@ void Window::big_init(int rows) {
         priv += (4 * n + 255) / 256 * 256;
         if (!real) return mtl::Buffer();
         tot += 4 * n;
-        if (lent) { mtl::Buffer v = XS_; v.bias = (size_t) xs_n_ * (2 * cm_.gu_bytes() + cm_.down_bytes()) + at; v.bytes = 4 * n; return v; }
+        if (lent) { mtl::Buffer v = XS_; v.bias = xs_lent_at_ + at; v.bytes = 4 * n; return v; }
         mtl::Buffer b = cx_->alloc_private(4 * n);
         if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", 4 * n); std::exit(4); }
         return b;
@@ -134,21 +140,25 @@ void Window::big_init(int rows) {
     auto H = [&](size_t n) { tot += 4 * n; return real ? cx_->alloc(4 * n) : mtl::Buffer(); };
     const auto S = [&](size_t n) { tot += n; return real ? cx_->alloc_shared(n) : mtl::Buffer(); };
     const auto U = [&](size_t n) { tot += n; if (!real) return mtl::Buffer(); mtl::Buffer b = cx_->alloc_private(n, true); if (!b.handle) { std::fprintf(stderr, "strata metal: no %zu bytes of VRAM for the prompt\n", n); std::exit(4); } return b; };
-    p.cpu.init(cm_.fmt(), TOPK, rows);
+    p.cpu.init(cm_.layers[0].f, TOPK, rows);
     std::string why = "no repacked matrices";
     p.dp4a = !packed_.empty() && cx_->pipeline_dot(p.lib, "ml_q8p_dot", 512, p.dot, why) && big_dot_check(why);
     if (p.dp4a) pkey_of_[&p.dot] = "pb:ml_q8p_dot";
-    const size_t gb = cm_.gu_bytes(), db = cm_.down_bytes();
     const char* xe = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // copies a turn, fewest picks (held, copied); 0,0,0: all on the CPU
     if (xe) std::sscanf(xe, "%d,%d,%d", &p.xup, &p.xmin, &p.xumin);
     p.xup = std::clamp(p.xup, 0, 64);
     p.xcap = XC * rows / 8 * 8;
     std::string wx;
-    if (p.dp4a && p.xmin > 0 && gb == db && gb % 16384 == 0 && T("blk.0.ffn_gate_exps.weight").type == ref::Q4_K && T("blk.0.ffn_down_exps.weight").type == ref::Q4_K &&
-        4 * NFF <= N && NFF % 256 == 0 && N % 256 == 0 && cx_->pipeline_dot(p.lib, "ml_q4_dot", 512, p.q4, wx) && big_q4_check(wx)) {
+    std::set<int> types;
+    bool fit = cm_.blob() % 256 == 0 && 4 * NFF <= N && NFF % 256 == 0 && N % 256 == 0;
+    for (const auto& L : cm_.layers) { types.insert({L.f.gu_type, L.f.d_type}); fit = fit && L.gs % 16 == 0 && L.ds % 16 == 0; }
+    if (p.dp4a && p.xmin > 0 && fit && std::all_of(types.begin(), types.end(), [&](int t) {
+            const std::string fn = "ml_x" + std::to_string(t) + "_dot";
+            if (!cx_->pipeline_dot(p.lib, fn, 512, p.xk[t], wx) || !big_x_check(t, wx)) { wx = fn + ": " + wx; return false; }
+            pkey_of_[&p.xk[t]] = "pb:" + fn;
+            return true;
+        })) {
         p.xs = true;
-        p.xpart = gb;
-        pkey_of_[&p.q4] = "pb:ml_q4_dot";
         p.score.assign((size_t) G_NL * nexp_, 0.0f);
         p.left.resize(MT * TOPK);
     }
@@ -239,14 +249,15 @@ bool Window::big_dot_check(std::string& why) {
 }
 
 // the same for the experts' kernel: a full tile and two that are not
-bool Window::big_q4_check(std::string& why) {
-    const int K = 512, R = 128, rb = K / 256 * 144, n[3] = {32, 9, 21}, NT = 32 + 16 + 24, P = NT;   // (the picks of a tile start at a multiple of 8)
+bool Window::big_x_check(int type, std::string& why) {
+    const int K = 512, R = 128, bb = (int) ref::row_bytes(type, 256), rb = K / 256 * bb, n[3] = {32, 9, 21}, NT = 32 + 16 + 24, P = NT;   // (the picks of a tile start at a multiple of 8)
     mtl::Buffer w = cx_->alloc_shared((size_t) rb * R * 3), x = cx_->alloc_shared((size_t) K * NT), xs = cx_->alloc_shared(8 * (size_t) K / 32 * NT),
                 y = cx_->alloc_shared(4 * (size_t) R * P), tl = cx_->alloc_shared(20 * 3);
     uint32_t z = 54321;
     const auto rnd = [&] { z = z * 1664525u + 1013904223u; return (int) (z >> 12); };
     for (size_t i = 0; i < (size_t) rb * R * 3; ++i) w.as<uint8_t>()[i] = (uint8_t) rnd();
-    for (size_t b = 0; b < (size_t) rb * R * 3; b += 144) for (int k = 0; k < 2; ++k) *(uint16_t*) (w.as<uint8_t>() + b + 2 * k) = (uint16_t) (0x3c00 + rnd() % 1024);
+    for (size_t b = 0; b < (size_t) rb * R * 3; b += (size_t) bb)
+        for (int k = 0; k < (type == ref::Q4_K || type == ref::Q5_K ? 2 : 1); ++k) *(uint16_t*) (w.as<uint8_t>() + b + (type == ref::Q6_K ? 208 : 2 * k)) = (uint16_t) (0x3c00 + rnd() % 1024);
     std::vector<float> xf((size_t) K * NT), wf((size_t) K);
     for (int b = 0; b < K / 32 * NT; ++b) {
         const float d = 1.0f + (float) (rnd() % 1000) / 1000.0f;
@@ -259,7 +270,7 @@ bool Window::big_q4_check(std::string& why) {
     for (int i = 0, at = 0; i < 3; at += (n[i++] + 7) / 8 * 8) { const uint32_t o = (uint32_t) (rb * R * i / 16); tl.as<Tile>()[i] = {{o, o, o}, (uint32_t) at, (uint32_t) n[i]}; }
     struct { int K, rows, row_bytes, down, zstride; uint32_t zero; } a{K, R, rb, 0, 0, 0};
     mtl::Dispatch d;
-    d.p = &bp_->q4;
+    d.p = &bp_->xk.at(type);
     d.args = {mtl::Arg::B(w), mtl::Arg::B(x), mtl::Arg::B(xs), mtl::Arg::B(y), mtl::Arg::V(a), mtl::Arg::B(tl)};
     d.grid[0] = (uint32_t) R / 64; d.grid[1] = 3;
     d.tg[0] = 128;
@@ -267,7 +278,7 @@ bool Window::big_q4_check(std::string& why) {
     cx_->run_graph({d});
     for (int i = 0, at = 0; i < 3; at += (n[i++] + 7) / 8 * 8)
         for (int r = 0; r < R; ++r) {
-            ref::dequant(ref::Q4_K, w.as<uint8_t>() + (size_t) rb * (R * i + r), wf.data(), K);
+            ref::dequant(type, w.as<uint8_t>() + (size_t) rb * (R * i + r), wf.data(), K);
             for (int c = 0; c < n[i]; ++c) {
                 const float* v = xf.data() + (size_t) (at + c) * K;
                 double want = 0, mag = 0;
@@ -294,12 +305,14 @@ void Window::big_split(int l, int gi) {
     g.uses.assign((size_t) xs_n_, 0);
     std::vector<uint8_t> busy = p.ng == 2 ? p.g[1 - gi].uses : std::vector<uint8_t>();   // read by the segment that runs now
     busy.resize((size_t) xs_n_, 0);
-    const size_t P16 = p.xpart / 16, S = (size_t) xs_n_;
+    const size_t G16 = L.gs / 16, S = (size_t) xs_n_;
     std::vector<int> mine;   // the GPU's experts
     std::vector<int> cold;   // the slots, least used first
     // The GPU's share: picks a token at most, so that the CPU's turn takes about as long as the segment beside it (measured at 1024 tokens a group,
     // where 3.6 to 5.6 for the turns next to an attention layer made no difference).  Fixed, not timed: one prompt always gives one result.
-    int room = std::min(p.xcap, (int) (4.6f * (float) g.T)), ncp = 0;
+    // More where the CPU's kernels are slower for the layer's formats (sweep at 6144 tokens, a file of IQ4_XS, Q4_K, Q5_K and Q6_K experts).
+    const float share = L.f.gu_type == ref::IQ4_XS ? 5.6f : L.f.gu_type == ref::Q4_K ? 4.6f : 5.2f;
+    int room = std::min(p.xcap, (int) (share * (float) g.T)), ncp = 0;
     size_t nc = 0;
     const size_t R = std::max<size_t>(1, std::min(S, (size_t) p.xup * 2));
     std::vector<int> row((size_t) nexp_, -1);
@@ -314,7 +327,7 @@ void Window::big_split(int l, int gi) {
         if (cold.empty() && S > R) {
             cold.resize(S - R);
             for (size_t s = 0; s < S - R; ++s) cold[s] = (int) s;
-            cold.erase(std::remove_if(cold.begin(), cold.end(), [&](int s) { return busy[(size_t) s] != 0; }), cold.end());
+            cold.erase(std::remove_if(cold.begin(), cold.end(), [&](int s) { return busy[(size_t) s] != 0 || xs_.cap[(size_t) s] < xs_.size[(size_t) l * nexp_]; }), cold.end());
             const size_t k = std::min(cold.size(), (size_t) p.xup);
             std::partial_sort(cold.begin(), cold.begin() + (ptrdiff_t) k, cold.end(), [&](int a, int b) { const float x = use(a), y = use(b); return x < y || (x == y && a < b); });
         }
@@ -333,7 +346,7 @@ void Window::big_split(int l, int gi) {
         xs_.place(pr, s);
         for (int k = 0; k < 3; ++k) {
             const mtl::Buffer& w = p.xw[(size_t) (3 * l + k)];
-            p.cp.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + (size_t) e * p.xpart, ((size_t) s * 3 + (size_t) k) * p.xpart, p.xpart});
+            p.cp.push_back({&w, (size_t) ((k == 0 ? L.gate : k == 1 ? L.up : L.down) - (const uint8_t*) w.ptr) + (size_t) e * (k == 2 ? L.ds : L.gs), xs_off(s) + (size_t) k * L.gs, k == 2 ? L.ds : L.gs});
         }
         ++ncp;
         mine.push_back(e);
@@ -346,11 +359,11 @@ void Window::big_split(int l, int gi) {
     int64_t did = 0;
     int32_t *map = g.xmap.as<int32_t>(), *tok = g.xtok.as<int32_t>();
     for (int e : mine) {
-        const size_t s = (size_t) xs_.slot_of[(size_t) l * nexp_ + e];
+        const size_t s = (size_t) xs_.slot_of[(size_t) l * nexp_ + e], o16 = xs_off((int) s) / 16;
         row[(size_t) e] = (int) at;
         g.uses[s] = 1;
         for (int c = 0; c < n[(size_t) e]; c += 32)
-            t[nt++] = {{(uint32_t) (3 * s * P16), (uint32_t) ((3 * s + 1) * P16), (uint32_t) ((3 * s + 2) * P16)}, at + (uint32_t) c, (uint32_t) std::min(32, n[(size_t) e] - c)};
+            t[nt++] = {{(uint32_t) o16, (uint32_t) (o16 + G16), (uint32_t) (o16 + 2 * G16)}, at + (uint32_t) c, (uint32_t) std::min(32, n[(size_t) e] - c)};
         did += n[(size_t) e];
         at += (uint32_t) n[(size_t) e];
         while (at % 8) tok[at++] = 0;
@@ -381,7 +394,7 @@ void Window::big_check(int s) {
     const int32_t *map = g.xmap.as<int32_t>(), *ids = g.ci.as<int32_t>();
     std::vector<float> G((size_t) N * NFF), U((size_t) N * NFF), D((size_t) N * NFF), h((size_t) NFF), o((size_t) N), c((size_t) N);
     std::vector<uint16_t> ch((size_t) N);
-    const size_t rg = ref::row_bytes(ref::Q4_K, N), rd = ref::row_bytes(ref::Q4_K, NFF);
+    const size_t rg = L.f.gu_row, rd = L.f.d_row;
     int seen = 0;
     for (int i = (s * 37) % 64; i < g.T * TOPK && seen < 6; i += 101) {
         if (map[i] < 0) continue;
@@ -390,14 +403,14 @@ void Window::big_check(int s) {
         const uint16_t* xh = g.cx.as<uint16_t>() + (size_t) (i / TOPK) * N;
         std::vector<float> x((size_t) N);
         for (int k = 0; k < N; ++k) x[(size_t) k] = ref::f16_to_f32(xh[k]);
-        for (int r = 0; r < NFF; ++r) { ref::dequant(ref::Q4_K, L.gate + e * p.xpart + r * rg, G.data() + (size_t) r * N, N); ref::dequant(ref::Q4_K, L.up + e * p.xpart + r * rg, U.data() + (size_t) r * N, N); }
-        for (int r = 0; r < N; ++r) ref::dequant(ref::Q4_K, L.down + e * p.xpart + r * rd, D.data() + (size_t) r * NFF, NFF);
+        for (int r = 0; r < NFF; ++r) { ref::dequant(L.f.gu_type, L.gate + e * L.gs + r * rg, G.data() + (size_t) r * N, N); ref::dequant(L.f.gu_type, L.up + e * L.gs + r * rg, U.data() + (size_t) r * N, N); }
+        for (int r = 0; r < N; ++r) ref::dequant(L.f.d_type, L.down + e * L.ds + r * rd, D.data() + (size_t) r * NFF, NFF);
         for (int r = 0; r < NFF; ++r) { double a = 0, b = 0; for (int k = 0; k < N; ++k) { a += (double) G[(size_t) r * N + k] * x[k]; b += (double) U[(size_t) r * N + k] * x[k]; } h[(size_t) r] = (float) (a / (1 + std::exp(-a)) * b); }
         for (int r = 0; r < N; ++r) { double a = 0; for (int k = 0; k < NFF; ++k) a += (double) D[(size_t) r * NFF + k] * h[(size_t) k]; o[(size_t) r] = (float) a; }
         const int32_t one = (int32_t) e, none[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
         int32_t id1[16]; float w1[16] = {1.0f};
         std::memcpy(id1, none, sizeof id1); id1[0] = one;
-        p.cpu.begin({L.gate, L.up, L.down}, 1, xh, id1, w1, ch.data(), 1);
+        p.cpu.begin({L.gate, L.up, L.down, &L.f}, 1, xh, id1, w1, ch.data(), 1);
         p.cpu.work(0);
         for (int k = 0; k < N; ++k) c[(size_t) k] = ref::f16_to_f32(ch[(size_t) k]);
         const float* y = p.big.as<float>() + (size_t) map[i] * N;
@@ -419,7 +432,7 @@ void Window::big_turn(int s) {
     if (p.xs) big_split(l, s % p.ng);
     else p.cp.clear();
     cx_->copy_commit(XS_, p.cp);
-    p.cpu.begin({L.gate, L.up, L.down}, g.T, g.cx.as<uint16_t>(), p.xs ? p.left.data() : g.ci.as<int32_t>(), g.cw.as<float>(), g.cy.as<uint16_t>(), cm_.threads());
+    p.cpu.begin({L.gate, L.up, L.down, &L.f}, g.T, g.cx.as<uint16_t>(), p.xs ? p.left.data() : g.ci.as<int32_t>(), g.cw.as<float>(), g.cy.as<uint16_t>(), cm_.threads());
     cm_.parallel([&](int id) {
         p.cpu.work(id);
     });
@@ -743,12 +756,12 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
                 qx = nullptr;
             };
             const size_t cap = (size_t) p.xcap, oq = 4 * 2 * cap * NFF, os = oq + cap * NFF, ox = os + cap * NFF / 4, oxs = ox + cap * N;
-            struct { int K, rows, row_bytes, down, zstride; uint32_t zero; } gu{N, NFF, N / 256 * 144, 0, (int) (cap * NFF), 0}, dn{NFF, N, NFF / 256 * 144, 1, 0, 0};
+            struct { int K, rows, row_bytes, down, zstride; uint32_t zero; } gu{N, NFF, (int) cm_.layers[(size_t) l].f.gu_row, 0, (int) (cap * NFF), 0}, dn{NFF, N, (int) cm_.layers[(size_t) l].f.d_row, 1, 0, 0};
             const uint32_t ha[2] = {(uint32_t) NFF / 32, (uint32_t) (cap * NFF)}, xa[2] = {(uint32_t) N / 32, 0}, ca[2] = {uT, N};
             I(PP("pb_xq"), "experts: x", {A::B(G.xq), A::B(G.xqs), A::B(p.xn, ox), A::B(p.xn, oxs), A::V(xa), A::B(xg, 64), A::B(xtok)}, 256, 13);
-            I(&p.q4, "experts: gate, up", {A::B(XS_), A::B(p.xn, ox), A::B(p.xn, oxs), A::B(p.xn), A::V(gu), A::B(xt)}, 128, 1);
+            I(&p.xk.at(cm_.layers[(size_t) l].f.gu_type), "experts: gate, up", {A::B(XS_), A::B(p.xn, ox), A::B(p.xn, oxs), A::B(p.xn), A::V(gu), A::B(xt)}, 128, 1);
             I(PP("pb_xh"), "experts: h", {A::B(p.xn), A::B(p.xn, oq), A::B(p.xn, os), A::V(ha), A::B(xg, 48)}, 256, 2);
-            I(&p.q4, "experts: down", {A::B(XS_), A::B(p.xn, oq), A::B(p.xn, os), A::B(p.big), A::V(dn), A::B(xt)}, 128, 3);
+            I(&p.xk.at(cm_.layers[(size_t) l].f.d_type), "experts: down", {A::B(XS_), A::B(p.xn, oq), A::B(p.xn, os), A::B(p.big), A::V(dn), A::B(xt)}, 128, 3);
             D(PP("pb_combine"), "from the CPU", {A::B(beside ? G.vy : G.cy), A::B(G.ys), A::B(G.sgv), A::B(p.bo), A::V(ca), A::B(p.big), A::B(xmap), A::B(beside ? G.vw : G.cw)}, n256((size_t) T * N), 1, 256);
         } else {
             const uint32_t ca[2] = {uT, N};
@@ -866,8 +879,7 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         for (int i = 0; i < p.ng; ++i) if (!p.now.got[i].get().empty()) { err = p.now.got[i].get(); return false; }
     // ---- the window's state after the group
     if (p.xs) {
-        std::memcpy(smapx_.ptr, xs_.slot_of.data(), smapx_.bytes);
-        xs_dirty_ = true;
+        xs_smap();
         if (prof || opprof) std::fprintf(stderr, "strata metal prompt: the GPU did %.1f%% of the picks, %lld experts copied\n", 100.0 * p.xpicks / std::max<int64_t>(1, p.xall), (long long) p.xcopied);
     }
     if (p.ng == 1) hp_ = 1 - hp_;

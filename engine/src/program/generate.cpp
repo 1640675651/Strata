@@ -7949,8 +7949,13 @@ int main(int argc, char** argv) {
                 for (const char* name : {"blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
                                          "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"}) {
                     size_t shard = 0;
-                    if (model.find(name, &shard) == nullptr || shard != 0) {
-                        err = std::string("Metal PLE requires ") + name + " in the first --native GGUF shard";
+#if defined(__x86_64__)
+                    constexpr bool any_shard = true;   // an Intel Mac's window opens every shard
+#else
+                    constexpr bool any_shard = false;
+#endif
+                    if (model.find(name, &shard) == nullptr || (shard != 0 && !any_shard)) {
+                        err = std::string("Metal PLE requires ") + name + (any_shard ? " in the --native GGUF" : " in the first --native GGUF shard");
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }

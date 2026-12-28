@@ -80,25 +80,31 @@ private:
 
 class CpuMoe {
 public:
-    struct Layer { const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr; };
-    bool init(int gu_type, int d_type, int n_embd, int n_ff, int topk, int max_tok, int threads, std::string& err) {
-        if (!kernels::cpu::native_fmt(gu_type, d_type, n_embd, n_ff, f_, err)) return false;
+    struct Layer { const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr; kernels::cpu::NativeFmt f; size_t gs = 0, ds = 0; };   // gs, ds: bytes of a gate (= an up), a down
+    // every layer has formats of its own (add()); the activations' are the same in all
+    bool add(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* gate, const uint8_t* up, const uint8_t* down, std::string& err) {
+        Layer L{gate, up, down, {}, 0, 0};
+        if (!kernels::cpu::native_fmt(gu_type, d_type, n_embd, n_ff, L.f, err)) return false;
+        if (!layers.empty() && (L.f.gu_act != layers[0].f.gu_act || L.f.d_act != layers[0].f.d_act)) { err = "the layers' experts read their input in different formats"; return false; }
+        L.gs = L.f.gu_row * (size_t) n_ff;
+        L.ds = L.f.d_row * (size_t) n_embd;
+        blob_ = std::max(blob_, 2 * L.gs + L.ds);
+        layers.push_back(L);
+        return true;
+    }
+    void init(int n_embd, int n_ff, int topk, int max_tok, int threads) {   // after the last add()
+        f_ = layers[0].f;
         N_ = n_embd; F_ = n_ff; K_ = topk;
-        gs_ = f_.gu_row * (size_t) n_ff;
-        ds_ = f_.d_row * (size_t) n_embd;
         pool_ = std::make_unique<SpinPool>(threads);
         act_.resize((size_t) max_tok * astride());
         y_.resize((size_t) max_tok * K_ * N_);
         h_.resize((size_t) max_tok * K_ * F_);
         hq_.resize((size_t) max_tok * K_ * hstride());
         gdone_ = std::vector<std::atomic<int>>((size_t) max_tok * K_);
-        return true;
     }
     std::vector<Layer> layers;
     int threads() const { return pool_ ? pool_->size() : 0; }
-    const kernels::cpu::NativeFmt& fmt() const { return f_; }
-    size_t gu_bytes() const { return gs_; }
-    size_t down_bytes() const { return ds_; }
+    size_t blob() const { return blob_; }   // the largest layer's expert
     template <class F> void parallel(F&& f) { pool_->run(f); }
     // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t])
     // halfway: called once, by the thread that takes the middle range of gate and up
@@ -124,10 +130,10 @@ public:
             while (qdone.load(std::memory_order_acquire) < T) {}
             const auto expert = [&](int g, kernels::cpu::NativeFmt& f) {
                 const int e = ents[g0[g]].e;
-                const uint8_t* blob = L.gate + (size_t) e * gs_;
-                f = f_;     // the file keeps gate, up and down apart: the offsets from this expert's gate
-                f.up_off = (size_t) (L.up + (size_t) e * gs_ - blob);
-                f.down_off = (size_t) (L.down + (size_t) e * ds_ - blob);
+                const uint8_t* blob = L.gate + (size_t) e * L.gs;
+                f = L.f;     // the file keeps gate, up and down apart: the offsets from this expert's gate
+                f.up_off = (size_t) (L.up + (size_t) e * L.gs - blob);
+                f.down_off = (size_t) (L.down + (size_t) e * L.ds - blob);
                 return blob;
             };
             kernels::cpu::NativeFmt f;
@@ -179,11 +185,12 @@ public:
     void touch() {
         std::atomic<size_t> nx{0};
         std::atomic<unsigned> sink{0};
-        const size_t per = gs_ * 256 / 16, parts = layers.size() * 3 * 16;
+        const size_t parts = layers.size() * 3 * 16;
         pool_->run([&](int) {
             unsigned x = 0;
             for (size_t i; (i = nx++) < parts;) {
                 const Layer& L = layers[i / 48];
+                const size_t per = (i / 16 % 3 == 2 ? L.ds : L.gs) * 256 / 16;
                 const uint8_t* b = (i / 16 % 3 == 0 ? L.gate : i / 16 % 3 == 1 ? L.up : L.down) + (i % 16) * per;
                 for (size_t o = 0; o < per; o += 4096) x += *(const volatile uint8_t*) (b + o);
             }
@@ -195,7 +202,7 @@ private:
     size_t hstride() const { return (f_.h_bytes + 127) / 64 * 64; }
     kernels::cpu::NativeFmt f_;
     int N_ = 0, F_ = 0, K_ = 0;
-    size_t gs_ = 0, ds_ = 0;
+    size_t blob_ = 0;
     std::unique_ptr<SpinPool> pool_;
     std::vector<uint8_t> act_;
     std::vector<float> y_;   // every pick's output

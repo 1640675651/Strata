@@ -2,22 +2,23 @@
 
 This page is for people with an Intel Mac that has a Radeon GPU with its own memory. It says what this branch changed so that
 Strata runs there, how to build and start it, how fast it is, and where it stops. **Status: experimental.** It was built and
-measured on one machine, with one model file:
+measured on one machine, with three files of one model:
 
 | | |
 | --- | --- |
 | Mac | MacBook Pro, Core i9-9980HK (8 cores, AVX2), 64 GB RAM |
 | GPU | Radeon Pro 5500M, 4 GB of its own memory (VRAM), PCIe x16 |
 | System | macOS 13.7.6, Xcode 15.2 |
-| Model | Qwen4-35B-A3B Q4_K_M from `ggml-org` (three GGUF files, 32.9 GB) |
+| Model | Qwen4-35B-A3B: Q4_K_M from `ggml-org` (three GGUF files, 32.9 GB), and Unsloth's UD-Q4_K_M (35.2 GB) and UD-IQ4_XS (32.0 GB) |
 
-> **On this page:** [Results](#results) · [The problem](#the-problem) · [How it runs](#how-it-runs-now) ·
+> **On this page:** [Results](#results) · [Unsloth's files](#unsloths-files) · [The problem](#the-problem) · [How it runs](#how-it-runs-now) ·
 > [What we changed](#what-we-changed-step-by-step) · [Lessons about the Radeon](#lessons-about-metal-on-this-radeon) ·
 > [Build and run](#build-and-run) · [Accuracy](#accuracy) · [Limits](#limits) · [Switches](#switches)
 
 ## Results
 
-"Reading" is the speed at which the prompt is processed. "Writing" is the speed of the answer. Both are in tokens a second.
+"Reading" is the speed at which the prompt is processed. "Writing" is the speed of the answer. Both are in tokens a second. This table is
+for the `ggml-org` file.
 
 | Case | Reading | Writing |
 | --- | ---: | ---: |
@@ -32,6 +33,27 @@ Two numbers in a cell are two runs. The full 256K prompt took 599 seconds until 
 For comparison, llama.cpp with the same split (experts on the CPU, the rest on the Radeon) wrote 10.5 tokens a second and read
 36 to 43 on this Mac when we began. That was a llama.cpp we had already patched for this machine. Its prompt speed was improved
 later (to about 115 at best), so the reading figures are not a comparison of the two programs today.
+
+## Unsloth's files
+
+UD-Q4_K_M and UD-IQ4_XS run from the two files as they were downloaded. No second copy of the model is written, only a small folder
+(77 MB and 413 MB) that says where the tables are in the file. All three files, measured in turn on one day:
+
+| | `ggml-org` Q4_K_M | UD-Q4_K_M | UD-IQ4_XS |
+| --- | ---: | ---: | ---: |
+| Size of one expert | 1.77 MB | 1.84 to 2.30 MB | 1.70 MB |
+| Reading, 2,048 tokens, 32K window (range of four runs) | 677 to 732 | 639 to 679 | 615 to 639 |
+| Writing, same runs | 25.1 to 26.7 | 25.4 to 25.5 | 26.7 to 27.1 |
+
+UD-Q4_K_M with a 128K window: 16,384 tokens read at 622 and wrote at 23.5 (`ggml-org`: 651 and 25.1); 65,536 tokens read at 538 and
+wrote at 19.0, with the CPU's clock lowered by the heat.
+
+- **Mixed formats.** UD-Q4_K_M stores its experts in four formats (IQ4_XS, Q4_K, Q5_K, Q6_K), different from layer to layer. Both chips
+  have prompt kernels for each. At start the Radeon's are compared with plain floating-point results.
+- **Writing follows the size of the experts.** The CPU reads them from RAM at about 28 GB/s in every format, and that is the limit.
+- **Reading** is slower for IQ4_XS: its values need 16-bit arithmetic on the CPU. The Radeon takes a larger share in those layers.
+- **Tables in Q5_K and Q6_K** (UD-IQ4_XS: some attention inputs, hyper-connections, the output head) are sent to the Radeon as Q8_0, made at
+  each start.
 
 ## The problem
 
@@ -114,7 +136,7 @@ These cost us the most time. They may help with other engines too.
 ## Build and run
 
 `setup.sh` and the released packages do not support Intel Macs. Build from this branch by hand, in the repository's folder. You need
-Xcode's command line tools, CMake, Ninja and Python 3, about 22 GB of free disk beside the downloaded model, and Apple's
+Xcode's command line tools, CMake, Ninja and Python 3, about 22 GB of free disk beside the downloaded model (1 GB for Unsloth's files), and Apple's
 [metal-cpp for macOS 15.2](https://developer.apple.com/metal/cpp/files/metal-cpp_macOS15.2_iOS18.2.zip), unpacked. We used this
 version of metal-cpp with the macOS 14.2 SDK.
 
@@ -126,7 +148,19 @@ cmake -S engine/metal -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_D
 ninja -C build strata
 ```
 
-**2. Prepare the model** (once). The first command copies the weights into the layout Strata expects. It does not compress them again:
+**2. Prepare the model** (once).
+
+*Unsloth's files* need no copy. Keep both files in one folder:
+
+```sh
+python3 -m venv venv && venv/bin/pip install numpy jinja2 regex
+venv/bin/python terminal/tools/qwen4_direct.py --gguf /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out model
+```
+
+In `strata.json` below, `--pack` is then `model/pack`, `--native` is file 1 and `--ple-gguf` is file 2 of the download.
+
+*The `ggml-org` file* needs a copy in another layout. The first command copies the weights into the layout Strata expects. It does not
+compress them again:
 we compared all 1,021 tables of the new file with the download, and they are the same byte for byte. The second one writes a small
 pack beside it (0.8 GB).
 
@@ -179,6 +213,9 @@ expert depends on what is in VRAM.
   tables; it was not tested on this Mac.
 - **Against llama.cpp** (first version, two texts): the average loss was 2.09 and 1.39, llama.cpp's CPU result 2.11 and 1.40. The
   difference in probabilities (KL 0.04 to 0.07) was close to the one between llama.cpp's own CPU and GPU results (0.03 to 0.04).
+- **Unsloth's files** against llama.cpp's CPU result for the same file: KL 0.05 on average for both (two texts, 254 tokens). The average loss
+  on 1,024 tokens of two other texts was 1.673 (`ggml-org`), 1.659 (UD-Q4_K_M) and 1.668 (UD-IQ4_XS), each ± 0.01 against the first: too
+  close to call one better.
 - **Each later step** was compared with the one before, and the differences stayed in that range. The last one: KL 0.013, loss
   -0.003 ± 0.006.
 - **Several steps are bit-identical** when the same experts are in VRAM: `2a35268`, `c26dc07`, `55b2c99`, `e1aa536` and `159dd40`.
@@ -190,9 +227,10 @@ In practice, the text can take another turn where two words are almost equally l
 
 - **Tested on one Mac only.** Another Radeon should fall back to the slower kernels, but nobody has tried one. We do not know how
   little RAM is enough; this Mac has 64 GB.
-- **One model file.** The fast prompt path is made for this Q4_K_M file. `.strata` files, Hadamard-folded files and Loop adapters are
-  refused on a GPU with its own memory. The kernel test fails here for IQ4_NL, IQ4_XS, IQ3 and NVFP4 weights, which this model does not
-  use on the GPU.
+- **Three model files.** The fast prompt path takes experts in Q4_K, Q5_K, Q6_K and IQ4_XS, gate and up of a layer in one format. Other files of
+  this model were not tried. `.strata` files, Hadamard-folded files and Loop adapters are
+  refused on a GPU with its own memory. The general kernel test fails here for IQ4_NL, IQ4_XS, IQ3 and NVFP4 weights. Of these the files
+  above use only IQ4_XS, for experts, and those kernels were compared with plain floating-point results separately.
 - **Not tested:** images, draft models (MTP, DFlash2) and several requests at once.
 - **Heat.** After a minute or more of steady load macOS lowers the CPU's clock (to about 40% in our long runs). Reading and
   writing get slower until the Mac has cooled down.
@@ -231,4 +269,5 @@ All are environment variables. The defaults are what we measured as best on this
 | `src/engine/prompt_big.inc`, `kernels/prompt_ml.metal` | reading in large groups |
 | `src/engine/cpu_moe.hpp`, `src/engine/cpu_gemm.cpp` | the experts on the CPU |
 | `src/engine/expert_slots.hpp` | which experts are in VRAM |
+| `src/gguf_lite.cpp` | several GGUF files as one, and joined tables as their parts |
 | `kernels/qsa2.metal`, `kernels/gemv.metal` | attention for prompts, matrix kernels for writing |

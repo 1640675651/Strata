@@ -345,6 +345,7 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
             }
     }
     const gguf::Tensor& out_t = T("output.weight");
+    if (!own_place(out_t)) { err = "dflash2: takes this file's output.weight as Q8_0 only"; return false; }
     {
         const char* hm = std::getenv("STRATA_DF2_HEAD");
         const std::string hms = hm ? std::string(hm) : std::string();

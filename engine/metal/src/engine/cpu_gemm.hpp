@@ -1,4 +1,5 @@
-// metal/src/engine/cpu_gemm.hpp - one layer's routed experts for a large group of prompt tokens on the CPU (an Intel Mac): Q4_K experts, AVX2.
+// metal/src/engine/cpu_gemm.hpp - one layer's routed experts for a large group of prompt tokens on the CPU (an Intel Mac): Q4_K, Q5_K, Q6_K and
+// IQ4_XS experts, AVX2, each layer in its own formats.
 // Most tokens are multiplied 8 at a time (their values side by side, the weights broadcast); what is left over one at a time by 8 rows, interleaved
 // into L1.  Both give the same bits.  An expert's weights are read from RAM once a group.
 #pragma once
@@ -12,7 +13,7 @@ namespace strata::metal_engine {
 
 class CpuGemm {
 public:
-    struct Layer { const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr; };
+    struct Layer { const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr; const kernels::cpu::NativeFmt* f = nullptr; };
     static bool supported(int gu_type, int d_type, int n_embd, int n_ff);
     void init(const kernels::cpu::NativeFmt& f, int topk, int max_tok);
     int max_tok() const { return M_; }
@@ -27,6 +28,7 @@ private:
     int N_ = 0, F_ = 0, K_ = 0, M_ = 0, nba_ = 0, nbh_ = 0;
     size_t gs_ = 0, ds_ = 0;
     std::vector<uint8_t> act_, hq_;       // the prepared activations: x of every token, h of every pick
+    std::vector<uint8_t> a6_, h6_;        // the same in 16 bits, for the formats that read those
     std::vector<uint8_t> hm_;             // h again, 8 picks of an expert side by side; expert g's from slot sl_[g] on
     std::vector<int> sl_;
     std::vector<float> h_;

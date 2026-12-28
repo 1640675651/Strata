@@ -154,23 +154,94 @@ kernel void pb_q8(device const float4* x [[buffer(0)]], device uint4* q [[buffer
     }
     s[at] = mx / 127.0f;
 }
-// ---- routed experts (Q4_K as in the file: 144 bytes per 256 weights) for the tokens that picked them, beside the CPU's.  A tile is up to 32
+// ---- routed experts (as in the file, 256 weights a block) for the tokens that picked them, beside the CPU's.  A tile is up to 32
 // picks of one expert: where its gate, up and down lie in the slots (in 16 bytes) and its first pick, a multiple of 8.
 struct XTile { uint off[3]; uint first, n; };
 struct XArgs { int K, rows, row_bytes, down, zstride; uint zero; };
+// The formats.  get: 32 weights as signed bytes, 16 a word, out of half a block's 128 (h: which 32), and what their sum is scaled by: (scale, minus
+// the minimum), or Q6_K's two scales, one for each 16.
+struct XQ4K {   // d, dm | 8 scales and minima in 6 bits | 4-bit codes: 32 bytes hold 64, the low halves first
+    enum { BB = 144, TAB = 1, TWO = 0 };
+    static inline float2 head(uint4 hd, uint H, uint h) {
+        const half2 d = as_type<half2>(hd.x);
+        const uint3 g = hd.yzw >> uint(h * 8);
+        const float f = float(d.x) * (H == 0 ? float(g.x & 63) : fma(float((g.x >> 6) & 3), 16.0f, float(g.z & 15)));
+        const float m = float(d.y) * (H == 0 ? float(g.y & 63) : fma(float((g.y >> 6) & 3), 16.0f, float((g.z >> 4) & 15)));
+        return float2(f, -m);
+    }
+    static inline float2 get(device const uchar* p, uint H, uint h, uint z, thread uint4& lo, thread uint4& hi, threadgroup const uint*) {
+        device const uint4* q = (device const uint4*) p;
+        const uint4 hd = q[0], v = q[1 + H * 4 + h];
+        lo = v & 0x0f0f0f0fu;
+        hi = (v >> 4) & 0x0f0f0f0fu;
+        return head(hd, H, h);
+    }
+};
+struct XQ5K {   // as Q4_K, the codes' fifth bits before them: 32 bytes, one bit for each 32 weights
+    enum { BB = 176, TAB = 1, TWO = 0 };
+    static inline float2 get(device const uchar* p, uint H, uint h, uint z, thread uint4& lo, thread uint4& hi, threadgroup const uint*) {
+        device const uint4* q = (device const uint4*) p;
+        const uint4 hd = q[0], v = q[3 + H * 4 + h], t = q[1 + h % 2] >> uint((H * 2 + h / 2) * 2);
+        lo = (v & 0x0f0f0f0fu) + z + (t & 0x01010101u) * 16u;
+        hi = ((v >> 4) & 0x0f0f0f0fu) + z + ((t >> 1) & 0x01010101u) * 16u;
+        return XQ4K::head(hd, H, h);
+    }
+};
+struct XQ6K {   // 64 bytes hold the low 4 bits of 128 codes, the low halves first; 32 bytes their upper 2; 16 scales; d.  A block is 210 bytes: its words may
+    // lie across the 4-byte ones a buffer is read in
+    enum { BB = 210, TAB = 1, TWO = 1 };
+    static inline uint4 at16(device const uchar* p, uint o) {   // 16 bytes at p + o; p a multiple of 2
+        const uint s = uint(ulong(p) & 2);
+        device const uint* q = (device const uint*) (p - s + o);
+        const uint4 a = *(device const packed_uint4*) q;
+        if (s == 0) return a;
+        return (a >> 16) + (uint4(a.yzw, q[4]) << 16);
+    }
+    static inline float2 get(device const uchar* p, uint H, uint h, uint z, thread uint4& lo, thread uint4& hi, threadgroup const uint*) {
+        const uint4 v = at16(p, H * 64 + h * 16), t = at16(p, 128 + H * 32 + (h % 2) * 16) >> uint((h / 2) * 2);
+        // code - 32: + 0x60, then the top bit turned, stays inside its byte
+        lo = ((v & 0x0f0f0f0fu) + z + (t & 0x03030303u) * 16u + 0x60606060u) ^ 0x80808080u;
+        hi = (((v >> 4) & 0x0f0f0f0fu) + z + ((t >> 4) & 0x03030303u) * 16u + 0x60606060u) ^ 0x80808080u;
+        const float d = float(as_type<half>(*(device const ushort*) (p + 208)));
+        return d * float2(as_type<char2>(*(device const ushort*) (p + 192 + H * 8 + h * 2)));
+    }
+};
+struct XIQ4 {   // d, 8 scales in 4 + 2 bits | 4-bit codes of a table of values: 16 bytes hold 32, the low halves first
+    enum { BB = 136, TAB = 256, TWO = 0 };
+    static inline uint4 look(uint4 v, uint z, threadgroup const uint* tab) {   // 4 codes a word -> 4 values
+        const uint4 w = v + z + (v >> 4);   // two codes in a byte
+        return uint4(tab[w.x & 255], tab[w.y & 255], tab[w.z & 255], tab[w.w & 255])
+             + (uint4(tab[(w.x >> 16) & 255], tab[(w.y >> 16) & 255], tab[(w.z >> 16) & 255], tab[(w.w >> 16) & 255]) << 16);
+    }
+    static inline float2 get(device const uchar* p, uint H, uint h, uint z, thread uint4& lo, thread uint4& hi, threadgroup const uint* tab) {
+        const uint2 hd = *(device const packed_uint2*) p;
+        const uint4 v = *(device const packed_uint4*) (p + 8 + H * 64 + h * 16);
+        lo = look(v & 0x0f0f0f0fu, z, tab);
+        hi = look((v >> 4) & 0x0f0f0f0fu, z, tab);
+        const uint i = H * 4 + h;
+        return float2(float(as_type<half2>(hd.x).x) * (fma(float((hd.x >> (16 + 2 * i)) & 3), 16.0f, float((hd.y >> (4 * i)) & 15)) - 32.0f), 0.0f);
+    }
+};
+constant char kIq4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 // x0, xs: codes and (scale, scale * sum of the codes) of every 32 values of the picks, in groups of 8 as for ml_q8p_dot (pb_xq, pb_xh).
 // As ml_q8p_dot: 64 rows by 32 picks, 128 weights a round, and the blocks' scales and minima through threadgroup memory too.
 // grid (rows / 64, tiles, z = 2: gate and up), 128 threads
-kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], constant X8* x0 [[buffer(1)]], constant F8* xs [[buffer(2)]],
+template <typename W>
+kernel void ml_x_dot(device const uchar* W0 [[buffer(0)]], constant X8* x0 [[buffer(1)]], constant F8* xs [[buffer(2)]],
                      device float* y0 [[buffer(3)]], constant XArgs& a [[buffer(4)]], constant XTile* tiles [[buffer(5)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
     enum { TR = 2, TC = 8, RR = 64 };
     threadgroup uint4 lw[RR * 8];
     threadgroup float2 lf[RR * 4];      // the scales and minima of the round's 4 blocks
+    threadgroup uint tab[W::TAB];
+    if (W::TAB > 1) for (ushort i = 0; i < 2; ++i) {   // two codes (the second in the upper half byte) -> two values
+        const ushort k = t * 2 + i;
+        tab[k + a.zero] = uint(uchar(kIq4[k & 15])) + a.zero + uint(uchar(kIq4[k >> 4])) * 256u;
+    }
     const ushort lane = t & 31;
     const uint sg = simd_broadcast_first(uint(t / 32));
     const uint first = tiles[tg.y].first, nc = tiles[tg.y].n;
-    device const uchar* w = W + ulong(tiles[tg.y].off[a.down ? 2 : tg.z]) * 16 + tg.x * RR * uint(a.row_bytes);
+    device const uchar* w = W0 + ulong(tiles[tg.y].off[a.down ? 2 : tg.z]) * 16 + tg.x * RR * uint(a.row_bytes);
     const uint g8 = first / 8 + min(sg, (nc - 1) / 8), nb = uint(a.K) / 32;
     constant X8* x = x0 + g8 * (nb * 2);
     constant F8* xd = xs + g8 * nb;
@@ -180,21 +251,18 @@ kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], constant X8* x0 [[buf
         for (uint H = 0; H < 2; ++H) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (ushort i = 0; i < 2; ++i) {
-                const uint n = uint(t) + i * 128, r = n / 4 + a.zero, h = n % 4 + a.zero;   // 16 bytes of a row
-                device const uint4* q = (device const uint4*) (w + r * uint(a.row_bytes) + B * 144);
-                const uint4 hd = q[0], v = q[1 + H * 4 + h];
-                const half2 d = as_type<half2>(hd.x);
-                const uint3 g = hd.yzw >> uint(h * 8);
-                const float f = float(d.x) * (H == 0 ? float(g.x & 63) : fma(float((g.x >> 6) & 3), 16.0f, float(g.z & 15)));
-                const float m = float(d.y) * (H == 0 ? float(g.y & 63) : fma(float((g.y >> 6) & 3), 16.0f, float((g.z >> 4) & 15)));
-                lf[((h + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = float2(f, -m);
-                const ushort j = (h / 2) * 4 + h % 2;                  // the low halves are weights 0 .. 31, the high ones 32 .. 63
-                lw[((j + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = v & 0x0f0f0f0fu;
-                lw[((j + 2 + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = (v >> 4) & 0x0f0f0f0fu;
+                const uint n = uint(t) + i * 128, r = n / 4 + a.zero, h = n % 4 + a.zero;   // 32 weights of a row
+                uint4 v0, v1;
+                const float2 f = W::get(w + r * uint(a.row_bytes) + B * W::BB, H, h, a.zero, v0, v1, tab);
+                lf[((h + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = f;
+                // lw: 16 weights each, in their order.  IQ4_XS keeps 32 together, Q6_K 128, the others 64
+                const uint j0 = W::TAB > 1 ? h * 2 : W::TWO ? h : (h / 2) * 4 + h % 2, j1 = W::TAB > 1 ? h * 2 + 1 : W::TWO ? h + 4 : j0 + 2;
+                lw[((j0 + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = v0;
+                lw[((j1 + a.zero) * 2 + (r % 2 + a.zero)) * 32 + (r / 2 + a.zero)] = v1;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint k = 0; k < 4; ++k) {
-                uint p[TR][TC];
+                uint p[TR][TC], p1[TR][TC];
                 for (short r = 0; r < TR; ++r) for (short c = 0; c < TC; ++c) p[r][c] = a.zero;
                 const uint bb = B * 8 + H * 4 + k;
                 const X8 u0 = x[bb * 2], u1 = x[bb * 2 + 1];
@@ -202,10 +270,13 @@ kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], constant X8* x0 [[buf
                 uint4 v0[TR], v1[TR];
                 for (short r = 0; r < TR; ++r) { v0[r] = lw[(k * 2 * 2 + r) * 32 + lane]; v1[r] = lw[((k * 2 + 1) * 2 + r) * 32 + lane]; }
                 for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v0[r][q], u0.v[c][q], p[r][c]);
+                if (W::TWO) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) { p1[r][c] = p[r][c]; p[r][c] = a.zero; }
                 for (short q = 0; q < 4; ++q) for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) p[r][c] = DOT(v1[r][q], u1.v[c][q], p[r][c]);
                 for (short r = 0; r < TR; ++r) {
                     const float2 f = lf[(k * 2 + r) * 32 + lane];
-                    for (short c = 0; c < TC; ++c) s[r][c] = fma(float(int(p[r][c])) * f.x, dx.v[c].x, fma(f.y, dx.v[c].y, s[r][c]));
+                    if (W::TWO) for (short c = 0; c < TC; ++c) s[r][c] = fma(fma(float(int(p1[r][c])), f.x, float(int(p[r][c])) * f.y), dx.v[c].x, s[r][c]);
+                    else if (W::TAB > 1) for (short c = 0; c < TC; ++c) s[r][c] = fma(float(int(p[r][c])) * f.x, dx.v[c].x, s[r][c]);
+                    else for (short c = 0; c < TC; ++c) s[r][c] = fma(float(int(p[r][c])) * f.x, dx.v[c].x, fma(f.y, dx.v[c].y, s[r][c]));
                 }
             }
         }
@@ -214,6 +285,10 @@ kernel void ml_q4_dot(device const uchar* W [[buffer(0)]], constant X8* x0 [[buf
     for (short c = 0; c < TC; ++c) if (sg * TC + c < nc)
         for (short r = 0; r < TR; ++r) y[(first + sg * TC + c) * uint(a.rows) + tg.x * RR + (lane + a.zero) * TR + r] = s[r][c];
 }
+template [[host_name("ml_x12_dot")]] kernel decltype(ml_x_dot<XQ4K>) ml_x_dot<XQ4K>;
+template [[host_name("ml_x13_dot")]] kernel decltype(ml_x_dot<XQ5K>) ml_x_dot<XQ5K>;
+template [[host_name("ml_x14_dot")]] kernel decltype(ml_x_dot<XQ6K>) ml_x_dot<XQ6K>;
+template [[host_name("ml_x23_dot")]] kernel decltype(ml_x_dot<XIQ4>) ml_x_dot<XIQ4>;
 // 32 values: codes, and (scale, scale * their sum)
 static inline float2 pb_codes(thread float4* v, thread uint4* w) {
     float4 m = 0.0f;

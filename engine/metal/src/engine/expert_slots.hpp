@@ -20,10 +20,13 @@ public:
         slot_of.assign((size_t) pairs, -1);
         pair_of.assign((size_t) slots, -1);
         use_.assign((size_t) pairs, 0.0f);
+        size.assign((size_t) pairs, 1);
+        cap.resize((size_t) slots, 1);
         moving_.clear();
     }
     std::vector<int32_t> slot_of;      // the pair's slot, or -1: a CPU expert.  Both sides of a window read this one table
     std::vector<int32_t> pair_of;      // the slot's pair (also while its copy is on the way), or -1
+    std::vector<uint32_t> size, cap;   // a pair's size and the largest a slot takes: a file's experts need not be all of one format
     int swaps_max = 8;                 // a token's
     float fade = 0.98f, margin = 2.0f, min_use = 2.0f;
     void age(int rows) { const float f = std::pow(fade, (float) rows); for (float& u : use_) u *= f; }   // before a group of a prompt
@@ -66,10 +69,14 @@ public:
             const float x = pair_of[(size_t) a] < 0 ? -1.0f : use_[(size_t) pair_of[(size_t) a]], y = pair_of[(size_t) b] < 0 ? -1.0f : use_[(size_t) pair_of[(size_t) b]];
             return x < y || (x == y && a < b);
         };
-        std::partial_sort(out_.begin(), out_.begin() + (ptrdiff_t) n, out_.end(), cold);
+        std::sort(out_.begin(), out_.end(), cold);
         for (size_t i = 0; i < n; ++i) {
-            const int s = out_[i], old = pair_of[(size_t) s];
-            if (old >= 0 && use_[(size_t) in_[i]] < use_[(size_t) old] + margin) break;
+            size_t j = 0;   // the least used slot it fits in
+            while (j < out_.size() && (out_[j] < 0 || cap[(size_t) out_[j]] < size[(size_t) in_[i]])) ++j;
+            if (j == out_.size()) continue;
+            const int s = out_[j], old = pair_of[(size_t) s];
+            if (old >= 0 && use_[(size_t) in_[i]] < use_[(size_t) old] + margin) continue;
+            out_[j] = -1;
             if (old >= 0) slot_of[(size_t) old] = -1;
             pair_of[(size_t) s] = in_[i];
             moving_.push_back({in_[i], s});

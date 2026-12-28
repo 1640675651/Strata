@@ -26,12 +26,18 @@ struct File {
     std::map<std::string, Tensor> tensors;
     std::map<std::string, std::string> meta_str;
     std::map<std::string, double> meta_num;
-    bool open(const std::string& path, std::string& err);
+    // all_shards: every file of a split model (x-00001-of-0000N.gguf) in one mapping, one behind the other: a tensor's offset counts from the
+    // first file's start.  And a Qwen4 file as llama.cpp publishes it, with some projections merged along the rows and the draft layer as a
+    // block, is shown split, as strata::GgufFile shows it (artifact/gguf_reader.hpp): the parts are byte ranges, nothing is copied.
+    bool open(const std::string& path, std::string& err, bool all_shards = false);
     const Tensor* find(const std::string& name) const {
         auto it = tensors.find(name);
         return it == tensors.end() ? nullptr : &it->second;
     }
     ~File();
+private:
+    bool parse(const std::string& path, size_t base, size_t bytes, bool first, std::string& err);
+    bool split_merged(std::string& err);
 };
 
 }  // namespace gguf
