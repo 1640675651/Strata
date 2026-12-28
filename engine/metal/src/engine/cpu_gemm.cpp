@@ -88,6 +88,94 @@ template <class Fn> AI void rows4(const Pk4* p, int nb, const Act4* const* act, 
         t += k;
     }
 }
+// ---- 8 tokens side by side: a slot.  A block of M slots: the tokens' values in the order the kernel reads them, their sums, their scales
+constexpr size_t SB = 2208;   // bytes a slot and block
+constexpr int MS = 6;         // slots a call
+AI void tr8p(const uint8_t* const* p, size_t at, __m256i* o, size_t step) {   // 32 bytes of 8 tokens -> 8 vectors of 4 bytes a token
+#define PAIR(r, h) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (p[r] + at + (h)))), _mm_loadu_si128((const __m128i*) (p[(r) + 4] + at + (h))), 1)
+    for (int h = 0; h < 2; ++h, o += 4 * step) {
+        const __m256i a = PAIR(0, 16 * h), b = PAIR(1, 16 * h), c = PAIR(2, 16 * h), d = PAIR(3, 16 * h);
+        const __m256i x = _mm256_unpacklo_epi32(a, b), q = _mm256_unpackhi_epi32(a, b), y = _mm256_unpacklo_epi32(c, d), s = _mm256_unpackhi_epi32(c, d);
+        _mm256_store_si256(o, _mm256_unpacklo_epi64(x, y)); _mm256_store_si256(o + step, _mm256_unpackhi_epi64(x, y));
+        _mm256_store_si256(o + 2 * step, _mm256_unpacklo_epi64(q, s)); _mm256_store_si256(o + 3 * step, _mm256_unpackhi_epi64(q, s));
+    }
+#undef PAIR
+}
+static int slots_of(int left) { return left <= MS ? left : left < 2 * MS ? (left + 1) / 2 : MS; }   // of the next call
+static void mix(const Act4* const* act, int n, int nb, uint8_t* out) {
+    static const Act4 none[16] = {};
+    const int S = (n + 7) / 8;
+    for (int s = 0; s < S;) {
+        const int M = slots_of(S - s);
+        for (int b = 0; b < nb; ++b, out += SB * M)
+            for (int m = 0; m < M; ++m) {
+                const Act4* a[8]; const uint8_t* p[8];
+                for (int i = 0; i < 8; ++i) { const int t = (s + m) * 8 + i; a[i] = (t < n ? act[t] : none) + b; p[i] = (const uint8_t*) a[i]->q; }
+                __m256i* o = (__m256i*) out + m;
+                for (int j = 0; j < 4; ++j, o += 16 * M) { tr8p(p, 64 * j, o, 2 * M); tr8p(p, 64 * j + 32, o + M, 2 * M); }
+                for (int g = 0; g < 4; ++g) for (int i = 0; i < 8; ++i) ((int32_t*) (o + g * M))[i] = a[i]->bp[g];
+                for (int i = 0; i < 8; ++i) ((float*) (o + 4 * M))[i] = a[i]->d;
+            }
+        s += M;
+    }
+}
+// one block of one row (as in the file) by M slots
+template <int M> AI void kers(const uint8_t* w, const uint8_t* act, float* res) {
+    alignas(32) uint8_t q[4][2][32];
+    const __m256i lo = _mm256_set1_epi8(15);
+    for (int j = 0; j < 4; ++j) { const __m256i x = _mm256_loadu_si256((const __m256i*) (w + 16 + 32 * j)); _mm256_store_si256((__m256i*) q[j][0], _mm256_and_si256(x, lo)); _mm256_store_si256((__m256i*) q[j][1], _mm256_and_si256(_mm256_srli_epi16(x, 4), lo)); }
+    uint16_t D[2]; memcpy(D, w, 4);
+    const __m128i u = _mm_loadu_si128((const __m128i*) w), m6 = _mm_set1_epi8(0x3f), m4 = _mm_set1_epi8(15), m2 = _mm_set1_epi8(0x30);   // d dm | scales | mins | the high bits
+    const __m128i top = _mm_and_si128(_mm_srli_epi32(u, 2), m2), u2 = _mm_shuffle_epi32(u, 0xff), hi4 = _mm_unpacklo_epi32(_mm_and_si128(u2, m4), _mm_and_si128(_mm_srli_epi32(u2, 4), m4));   // dwords: scales 4-7, mins 4-7
+    const __m128i l6 = _mm_shuffle_epi32(_mm_and_si128(u, m6), 0x99), h6 = _mm_or_si128(hi4, _mm_shuffle_epi32(top, 0x99));   // dwords 1, 2: scales, mins
+    const __m256i sm = _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(l6, h6));   // bytes 0-7 the scales, 8-15 the mins
+    const __m256i* a = (const __m256i*) act;
+    __m256i is[M]; for (int m = 0; m < M; ++m) is[m] = _mm256_setzero_si256();
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        __m256i s0[M], s1[M]; for (int m = 0; m < M; ++m) s0[m] = s1[m] = _mm256_setzero_si256();
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k, a += 2 * M) {
+            const __m256i w0 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (q[j][0] + 4 * k))), w1 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (q[j][1] + 4 * k)));
+#pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) { s0[m] = _mm256_add_epi16(s0[m], _mm256_maddubs_epi16(w0, a[m])); s1[m] = _mm256_add_epi16(s1[m], _mm256_maddubs_epi16(w1, a[M + m])); KEEP(s0[m]); KEEP(s1[m]); }
+        }
+        const __m256i c0 = _mm256_shuffle_epi8(sm, _mm256_set1_epi16((short) (0x8000 | 2 * j))), c1 = _mm256_shuffle_epi8(sm, _mm256_set1_epi16((short) (0x8000 | (2 * j + 1))));
+        for (int m = 0; m < M; ++m) is[m] = _mm256_add_epi32(is[m], _mm256_add_epi32(_mm256_madd_epi16(s0[m], c0), _mm256_madd_epi16(s1[m], c1)));
+    }
+    const __m256 d = _mm256_set1_ps(_cvtsh_ss(D[0])), dm = _mm256_set1_ps(_cvtsh_ss(D[1]));
+    __m256i g[4]; for (int i = 0; i < 4; ++i) g[i] = _mm256_shuffle_epi8(sm, _mm256_set1_epi32((int) (0x80008000u | (uint32_t) (8 + 2 * i) | (uint32_t) (9 + 2 * i) << 16)));
+    for (int m = 0; m < M; ++m) {
+        __m256i x = _mm256_setzero_si256(); for (int i = 0; i < 4; ++i) x = _mm256_add_epi32(x, _mm256_madd_epi16(g[i], a[i * M + m]));
+        const __m256 v = _mm256_fmsub_ps(d, _mm256_cvtepi32_ps(is[m]), _mm256_mul_ps(dm, _mm256_cvtepi32_ps(x)));
+        _mm256_store_ps(res + 8 * m, _mm256_fmadd_ps(v, _mm256_load_ps((const float*) (a + 4 * M + m)), _mm256_load_ps(res + 8 * m)));
+    }
+}
+// R rows by M slots: res[row][slot].  A block of the tokens stays in L1 for all the rows; the rows of the next block, or of the next call (nx), are fetched meanwhile
+template <int M> static void bands(const uint8_t* w, size_t rb, int R, int nb, const uint8_t* act, float* res, size_t rs, const uint8_t* nx) {
+    for (int b = 0; b < nb; ++b, act += SB * M)
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* x = w + r * rb + 144 * b, *p = b + 1 < nb ? x + 144 : nx ? nx + r * rb : nullptr;
+            if (p) { _mm_prefetch((const char*) p, _MM_HINT_T0); _mm_prefetch((const char*) p + 64, _MM_HINT_T0); _mm_prefetch((const char*) p + 128, _MM_HINT_T0); }
+            kers<M>(x, act, res + r * rs);
+        }
+}
+// w's R rows by the n tokens of act (mix): res[row][token]
+static void slots(const uint8_t* w, size_t rb, int R, int nb, const uint8_t* act, int n, float* res, const uint8_t* nx) {
+    const int S = (n + 7) / 8; const size_t rs = (size_t) S * 8;
+    std::memset(res, 0, rs * R * 4);
+    for (int s = 0; s < S;) {
+        const int M = slots_of(S - s); const uint8_t* a = act + SB * nb * s; float* o = res + 8 * s; const uint8_t* x = s == 0 ? nx : nullptr;
+        switch (M) { case 6: bands<6>(w, rb, R, nb, a, o, rs, x); break; case 5: bands<5>(w, rb, R, nb, a, o, rs, x); break; case 4: bands<4>(w, rb, R, nb, a, o, rs, x); break; case 3: bands<3>(w, rb, R, nb, a, o, rs, x); break; case 2: bands<2>(w, rb, R, nb, a, o, rs, x); break; default: bands<1>(w, rb, R, nb, a, o, rs, x); }
+        s += M;
+    }
+}
+AI void tr8f(__m256* v) {   // 8 x 8
+    __m256 t[8], u[8];
+    for (int i = 0; i < 4; ++i) { t[2 * i] = _mm256_unpacklo_ps(v[2 * i], v[2 * i + 1]); t[2 * i + 1] = _mm256_unpackhi_ps(v[2 * i], v[2 * i + 1]); }
+    for (int i = 0; i < 2; ++i) for (int k = 0; k < 2; ++k) { u[4 * i + 2 * k] = _mm256_shuffle_ps(t[4 * i + k], t[4 * i + 2 + k], 0x44); u[4 * i + 2 * k + 1] = _mm256_shuffle_ps(t[4 * i + k], t[4 * i + 2 + k], 0xee); }
+    for (int i = 0; i < 4; ++i) { v[i] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x20); v[i + 4] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x31); }
+}
 AI __m256 exp8(__m256 x) {
     x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.f)), _mm256_set1_ps(88.f));
     const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504f)), 8);
@@ -97,6 +185,8 @@ AI __m256 exp8(__m256 x) {
     for (float c : {1.3981999507e-3f, 8.3334519073e-3f, 4.1665795894e-2f, 1.6666665459e-1f, 5.0000001201e-1f, 1.f, 1.f}) p = _mm256_fmadd_ps(p, x, _mm256_set1_ps(c));
     return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23)));
 }
+// how many of an expert's n tokens go in slots; the others go one by one, 8 rows at once (few tokens would leave most of a slot empty)
+static int wide_of(int n) { return n <= 12 ? 0 : (n - 1) % 8 < 4 ? n / 8 * 8 : n; }
 constexpr int STRIP = 64;   // rows of down a thread sums over all experts
 }  // namespace
 
@@ -133,6 +223,8 @@ void CpuGemm::begin(const Layer& L, int T, const uint16_t* x, const int32_t* ids
     const auto n = [this](int g) { return start_[(size_t) g + 1] - start_[(size_t) g]; };
     const double lim = (3.0 * ng + start_.back()) / (nth * 8);
     un_.clear();
+    sl_.assign(1, 0); for (int g = 0; g < ng; ++g) sl_.push_back(sl_.back() + (wide_of(n(g)) + 7) / 8);
+    hm_.resize(std::max(hm_.size(), (size_t) sl_.back() * nbh_ * SB + 32));
     for (int g = 0; g < ng; ++g) {
         const int cut = std::clamp((int) ((3 + n(g)) / lim + 0.99), 1, F_ / 32);
         for (int c = 0; c < cut; ++c) un_.push_back({g, F_ * c / cut / 32 * 32, c + 1 == cut ? F_ : F_ * (c + 1) / cut / 32 * 32, cut});
@@ -152,47 +244,75 @@ void CpuGemm::work(int) {
     alignas(32) Pk4 buf[16];
     static thread_local std::vector<const Act4*> aq;
     static thread_local std::vector<float> tg, tu, xf;
+    static thread_local std::vector<uint8_t> mb;
     xf.resize((size_t) N_);
     static thread_local std::vector<uint8_t> q8;
     q8.resize(std::max(f_.act_bytes, f_.h_bytes) + 64);
     Act4* act = (Act4*) act_.data();
     Act4* hq = (Act4*) hq_.data();
+    uint8_t* hm = (uint8_t*) (((uintptr_t) hm_.data() + 31) & ~(uintptr_t) 31);
     for (int t; (t = qa_++) < T_;) {
         for (int k = 0; k < N_; k += 8) _mm256_storeu_ps(xf.data() + k, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (x_ + (size_t) t * N_ + k))));
         kernels::cpu::native_quant_act(f_, xf.data(), q8.data());
         prep4(q8.data(), nba_, act + (size_t) t * nba_);
     }
     barrier();
-    for (int u; (u = qu_++) < (int) un_.size();) {
+    for (int u = qu_++, un; u < (int) un_.size(); u = un) {
+        un = qu_++;   // (its first rows are fetched during the last ones of this)
         const Unit U = un_[(size_t) u];
+        const uint8_t* then = un < (int) un_.size() ? L_.gate + (size_t) exp_[(size_t) un_[(size_t) un].g] * gs_ + (size_t) un_[(size_t) un].lo * f_.gu_row : nullptr;
         const int a = start_[(size_t) U.g], n = start_[(size_t) U.g + 1] - a;
         const size_t e = (size_t) exp_[(size_t) U.g];
         aq.resize((size_t) n); tg.resize((size_t) n * STRIP); tu.resize((size_t) n * STRIP);
         for (int k = 0; k < n; ++k) aq[(size_t) k] = act + (size_t) (ent_[(size_t) (a + k)] / K_) * nba_;
-        for (int r = U.lo; r < U.hi; r += STRIP) {
+        const int nw = wide_of(n);
+        if (nw) {
+            const size_t S = (size_t) (nw + 7) / 8;
+            mb.resize(S * nba_ * SB + 2 * S * 8 * STRIP * 4 + 64);
+            uint8_t* ma = (uint8_t*) (((uintptr_t) mb.data() + 31) & ~(uintptr_t) 31);
+            float *G = (float*) (ma + S * nba_ * SB), *Q = G + S * 8 * STRIP;
+            mix(aq.data(), nw, nba_, ma);
+            const uint8_t *wg = L_.gate + e * gs_, *wu = L_.up + e * gs_;
+            for (int r = U.lo; r < U.hi; r += STRIP) {
+                const int m = std::min(U.hi - r, STRIP);
+                slots(wg + (size_t) r * f_.gu_row, f_.gu_row, m, nba_, ma, nw, G, wu + (size_t) r * f_.gu_row);
+                slots(wu + (size_t) r * f_.gu_row, f_.gu_row, m, nba_, ma, nw, Q, r + STRIP < U.hi ? wg + (size_t) (r + STRIP) * f_.gu_row : then);
+                const __m256 one = _mm256_set1_ps(1.f);
+                for (size_t s = 0; s < S; ++s) for (int j = 0; j < m; j += 8) {
+                    __m256 v[8];
+                    for (int i = 0; i < 8; ++i) { const size_t at = ((size_t) (j + i) * S + s) * 8; const __m256 g = _mm256_load_ps(G + at);
+                        v[i] = _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, exp8(_mm256_sub_ps(_mm256_setzero_ps(), g)))), _mm256_load_ps(Q + at)); }
+                    tr8f(v);
+                    for (int i = 0; i < std::min(8, nw - (int) s * 8); ++i) _mm256_storeu_ps(h_.data() + (size_t) (a + (int) s * 8 + i) * F_ + r + j, v[i]);
+                }
+            }
+        }
+        if (nw < n) for (int r = U.lo; r < U.hi; r += STRIP) {
             const int m = std::min(U.hi - r, STRIP);
             for (int w = 0; w < 2; ++w) {
                 float* to = w ? tu.data() : tg.data();
                 const uint8_t* src = (w ? L_.up : L_.gate) + e * gs_;
                 for (int j = 0; j < m; j += 8) {
                     pack4(src + (size_t) (r + j) * f_.gu_row, f_.gu_row, nba_, buf);
-                    rows4(buf, nba_, aq.data(), n, r + j + 8 < U.hi ? src + (size_t) (r + j + 8) * f_.gu_row : nullptr, f_.gu_row, [&](int q, __m256 y) __attribute__((always_inline)) { _mm256_storeu_ps(to + (size_t) q * STRIP + j, y); });
+                    rows4(buf, nba_, aq.data() + nw, n - nw, r + j + 8 < U.hi && nw == 0 ? src + (size_t) (r + j + 8) * f_.gu_row : nullptr, f_.gu_row, [&](int q, __m256 y) __attribute__((always_inline)) { _mm256_storeu_ps(to + (size_t) q * STRIP + j, y); });
                 }
             }
             const __m256 one = _mm256_set1_ps(1.f);
-            for (int k = 0; k < n; ++k) {
-                float* h = h_.data() + (size_t) (a + k) * F_ + r;
+            for (int k = 0; k < n - nw; ++k) {
+                float* h = h_.data() + (size_t) (a + nw + k) * F_ + r;
                 for (int j = 0; j < m; j += 8) {
                     const __m256 g = _mm256_loadu_ps(tg.data() + (size_t) k * STRIP + j);
                     _mm256_storeu_ps(h + j, _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, exp8(_mm256_sub_ps(_mm256_setzero_ps(), g)))), _mm256_loadu_ps(tu.data() + (size_t) k * STRIP + j)));
                 }
             }
         }
-        if (left_[(size_t) U.g].fetch_sub(1, std::memory_order_acq_rel) == 1)   // the expert's last range: its h is whole
+        if (left_[(size_t) U.g].fetch_sub(1, std::memory_order_acq_rel) == 1) {   // the expert's last range: its h is whole
             for (int k = 0; k < n; ++k) {
                 kernels::cpu::native_quant_h(f_, h_.data() + (size_t) (a + k) * F_, q8.data());
                 prep4(q8.data(), nbh_, hq + (size_t) (a + k) * nbh_);
             }
+            if (nw) { for (int k = 0; k < nw; ++k) aq[(size_t) k] = hq + (size_t) (a + k) * nbh_; mix(aq.data(), nw, nbh_, hm + (size_t) sl_[(size_t) U.g] * nbh_ * SB); }
+        }
     }
     barrier();
     // a thread takes a strip of output rows and sums it over the experts in their order: no two threads write one value, and the same bits
@@ -206,12 +326,25 @@ void CpuGemm::work(int) {
         for (int g = 0; g < ng; ++g) {
             const int a = start_[(size_t) g], n = start_[(size_t) g + 1] - a;
             const uint8_t* src = L_.down + (size_t) exp_[(size_t) g] * ds_;
+            const int nw = wide_of(n);
+            if (nw) {
+                const size_t S = (size_t) (nw + 7) / 8;
+                mb.resize(S * 8 * STRIP * 4 + 64);
+                float* G = (float*) (((uintptr_t) mb.data() + 31) & ~(uintptr_t) 31);
+                slots(src + (size_t) r * f_.d_row, f_.d_row, m, nbh_, hm + (size_t) sl_[(size_t) g] * nbh_ * SB, nw, G, g + 1 < ng ? L_.down + (size_t) exp_[(size_t) g + 1] * ds_ + (size_t) r * f_.d_row : nullptr);
+                for (size_t s = 0; s < S; ++s) for (int j = 0; j < m; j += 8) {
+                    __m256 v[8]; for (int i = 0; i < 8; ++i) v[i] = _mm256_load_ps(G + ((size_t) (j + i) * S + s) * 8);
+                    tr8f(v);
+                    for (int q = 0; q < std::min(8, nw - (int) s * 8); ++q) { const int i = ent_[(size_t) a + s * 8 + (size_t) q]; float* d = o + (size_t) (i / K_) * STRIP + j; _mm256_store_ps(d, _mm256_fmadd_ps(v[q], _mm256_broadcast_ss(w_ + i), _mm256_load_ps(d))); }
+                }
+                if (nw == n) continue;
+            }
             aq.resize((size_t) n);
             for (int k = 0; k < n; ++k) aq[(size_t) k] = hq + (size_t) (a + k) * nbh_;
             for (int j = 0; j < m; j += 8) {
                 pack4(src + (size_t) (r + j) * f_.d_row, f_.d_row, nbh_, buf);
-                rows4(buf, nbh_, aq.data(), n, j + 8 < m ? src + (size_t) (r + j + 8) * f_.d_row : nullptr, f_.d_row, [&](int q, __m256 y) __attribute__((always_inline)) {
-                    const int i = ent_[(size_t) (a + q)];
+                rows4(buf, nbh_, aq.data() + nw, n - nw, j + 8 < m && nw == 0 ? src + (size_t) (r + j + 8) * f_.d_row : nullptr, f_.d_row, [&](int q, __m256 y) __attribute__((always_inline)) {
+                    const int i = ent_[(size_t) (a + nw + q)];
                     float* d = o + (size_t) (i / K_) * STRIP + j;
                     _mm256_store_ps(d, _mm256_fmadd_ps(y, _mm256_broadcast_ss(w_ + i), _mm256_load_ps(d)));
                 });

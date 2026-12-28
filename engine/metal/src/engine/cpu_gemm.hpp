@@ -1,5 +1,6 @@
 // metal/src/engine/cpu_gemm.hpp - one layer's routed experts for a large group of prompt tokens on the CPU (an Intel Mac): Q4_K experts, AVX2.
-// The weights of 8 rows are interleaved into L1 and multiplied by every token that picked the expert, so they are read from RAM once a group.
+// Most tokens are multiplied 8 at a time (their values side by side, the weights broadcast); what is left over one at a time by 8 rows, interleaved
+// into L1.  Both give the same bits.  An expert's weights are read from RAM once a group.
 #pragma once
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -26,6 +27,8 @@ private:
     int N_ = 0, F_ = 0, K_ = 0, M_ = 0, nba_ = 0, nbh_ = 0;
     size_t gs_ = 0, ds_ = 0;
     std::vector<uint8_t> act_, hq_;       // the prepared activations: x of every token, h of every pick
+    std::vector<uint8_t> hm_;             // h again, 8 picks of an expert side by side; expert g's from slot sl_[g] on
+    std::vector<int> sl_;
     std::vector<float> h_;
     Layer L_;
     int T_ = 0, nth_ = 1;
