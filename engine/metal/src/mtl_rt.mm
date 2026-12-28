@@ -1114,7 +1114,7 @@ Buffer Context::alloc_private(size_t bytes, bool untracked) {
     return r;
 }
 uint64_t Context::vram_left() const {
-    const uint64_t all = [impl_->dev recommendedMaxWorkingSetSize], used = [impl_->dev currentAllocatedSize];
+    const uint64_t all = [impl_->dev recommendedMaxWorkingSetSize], used = [impl_->dev currentAllocatedSize] - not_vram_;
     return all > used ? all - used : 0;
 }
 uint8_t* Context::copy_staging(size_t bytes) {

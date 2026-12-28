@@ -51,6 +51,8 @@ struct Window::BigPrompt {
     double rows_ms = 0;                              // waiting for them
     CpuGemm cpu;
     int ng = 1;
+    mtl::Buffer kq1, vq1, ksc1, vsc1, kflag, kslot, kpage, kn, kstat;   // the K/V in RAM: the pages a slice picked, in VRAM
+    size_t kcap = 0;                                 // their most
     const std::vector<int>* layers = nullptr;
     double cpu_ms = 0;
 };
@@ -64,8 +66,9 @@ int Window::big_rows() {
             if (nm.rfind("blk.", 0) == 0 && t.shape.size() == 2 && nm.find("_exps.") == std::string::npos && !q8off_.count(nm) &&
                 t.type != ref::Q8_0 && t.type != ref::BF16 && t.type != ref::F32) return 0;
         int r = std::min(want, 4096);
+        const double kv_gather = kv_ram_ ? 134e6 : 0;   // big_init: kq1 .. vsc1
         if (std::getenv("STRATA_METAL_PROMPT_CHUNK") == nullptr)   // smaller groups (0.61 to 0.66 MB a token) when a long context leaves little VRAM: decoding slows to half once it is full
-            while (r > 64 && (double) cx_->vram_left() - 0.66e6 * r < 450e6) r /= 2;
+            while (r > 64 && (double) cx_->vram_left() - 0.66e6 * r - kv_gather < 450e6) r /= 2;
         big_init(r);
     }
     return bp_->MT;
@@ -116,6 +119,12 @@ void Window::big_init(int rows) {
     p.go = V(MT * G_ZV); p.yh = V(MT * G_ZV / 2); p.y = V(MT * G_ZV); p.kcur = V(MT * G_KV); p.vcur = V(MT * G_KV); p.iqr = V(MT * G_IQR); p.ikr = V(MT * G_ID);
     p.qcur = V(MT * G_QOUT); p.qidx = V(MT * G_IH * G_ID); p.scores = V(QS * (size_t) MB); p.qids = V(QS * G_BUD);
     p.part = V(QS * G_QCHUNKS * G_QH * (G_QD + 2)); p.XQ = V((MT + 4 * QS) * G_QOUT);
+    if (kv_ram_ && !(std::getenv("STRATA_METAL_KV_GATHER") && std::getenv("STRATA_METAL_KV_GATHER")[0] == '0') && P(lqsa_, "qsa_kv_slots", {}, "qsa_kv_slots")->simd_width == 32) {   // 0: the attention reads RAM
+        p.kcap = std::min((size_t) MB, QS * (G_BUD / 4 + 1));
+        const size_t cells = p.kcap * 4 * G_QKV;
+        p.kq1 = V(cells * G_QD / 4); p.vq1 = V(cells * G_QD / 4); p.ksc1 = V(cells * 2); p.vsc1 = V(cells * 2);
+        p.kflag = H((size_t) MB + 1024); p.kslot = V((size_t) MB + 1024); p.kpage = V(p.kcap); p.kn = V(4); p.kstat = cx_->alloc_shared(64);
+    }
     p.logits = V(MT * nexp_); p.ids = V(MT * TOPK); p.wts = V(MT * TOPK); p.gsh = V(MT * NFF); p.ush = V(MT * NFF); p.hh = V(MT * NFF);
     p.cpu.init(cm_.fmt(), TOPK, rows);
     std::string why = "no repacked matrices";
@@ -630,20 +639,31 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
                       {A::B(p.qidx, (size_t) s * G_IH * G_ID * 4), A::B(pooled_[qi]), A::B(dead_[qi]), A::B(p.scores), A::V(as)},
                       (uint32_t) (ns + 3) / 4, (uint32_t) (((pos0 + s + ns) / 4 + 127) / 128 + 1), 128);
                 D(P(lqsa_, "qsa_topk2", {}, "qsa_topk"), "qsa select", {A::B(p.scores), A::B(p.qids), A::V(as)}, (uint32_t) ns, 1, 1024);
+                const mtl::Buffer *kq = &kq_[qi], *vq = &vq_[qi], *ksc = &ksc_[qi], *vsc = &vsc_[qi];
+                if (p.kcap) {
+                    const uint32_t nb = (uint32_t) (pos0 + T + 3) / 4,   // (the group's, not the slice's: the first slice clears them all)
+                                   ka[5] = {(uint32_t) (pos0 + s), (uint32_t) ns, nb, s == 0, (uint32_t) p.kcap}, ni = n256((size_t) ns * G_BUD);
+                    D(P(lqsa_, "qsa_kv_mark", {}, "qsa_kv_mark"), "qsa gather", {A::B(p.qids), A::B(p.kflag), A::V(ka)}, ni, 1, 256);
+                    D(P(lqsa_, "qsa_kv_slots", {}, "qsa_kv_slots"), "qsa gather", {A::B(p.kflag), A::B(p.kslot), A::B(p.kpage), A::B(p.kn), A::B(p.kstat), A::V(ka)}, 1, 1, 1024);
+                    D(P(lqsa_, "qsa_kv_copy", {}, "qsa_kv_copy"), "qsa gather",
+                      {A::B(p.kn), A::B(p.kpage), A::B(*kq), A::B(*vq), A::B(*ksc), A::B(*vsc), A::B(p.kq1), A::B(p.vq1), A::B(p.ksc1), A::B(p.vsc1)}, (uint32_t) std::min((size_t) nb, p.kcap), 1, 128);
+                    D(P(lqsa_, "qsa_kv_renum", {}, "qsa_kv_renum"), "qsa gather", {A::B(p.qids), A::B(p.kslot), A::V(ka)}, ni, 1, 256);
+                    kq = &p.kq1; vq = &p.vq1; ksc = &p.ksc1; vsc = &p.vsc1;
+                }
                 if (G_QH == 8 * G_QKV && fast_attn) {
                     const size_t o_pt = (size_t) p.QS * G_QKV * G_BUD * 32;   // the scores, then the values' parts
                     const uint32_t un = (uint32_t) ns;
                     D(P(lqsa_, "qsa_attn_s", {}, "qsa_attn_s"), "qsa attention",
-                      {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(kq_[qi]), A::B(ksc_[qi]), A::B(p.qids), A::B(p.part), A::V(as)}, un, G_QKV, 256, (G_BUD + 255) / 256);
+                      {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(*kq), A::B(*ksc), A::B(p.qids), A::B(p.part), A::V(as)}, un, G_QKV, 256, (G_BUD + 255) / 256);
                     D(P(lqsa_, "qsa_attn_p", {}, "qsa_attn_p"), "qsa attention", {A::B(p.part), A::V(as)}, G_QKV, un, 256);
                     D(P(lqsa_, "qsa_attn_v", {}, "qsa_attn_v"), "qsa attention",
-                      {A::B(p.part), A::B(vq_[qi]), A::B(vsc_[qi]), A::B(p.qids), A::B(p.part, o_pt), A::V(as)}, un, G_QKV, 32, G_BUD / 512);
+                      {A::B(p.part), A::B(*vq), A::B(*vsc), A::B(p.qids), A::B(p.part, o_pt), A::V(as)}, un, G_QKV, 32, G_BUD / 512);
                     D(P(lqsa_, "qsa_attn_g", {}, "qsa_attn_g"), "qsa attention",
                       {A::B(p.part, o_pt), A::B(p.big, (size_t) s * G_QFULL * 4), A::B(p.XQ, (size_t) s * G_QOUT * 4), A::V(as)}, un * G_QH / 4, 1, 256);
                     continue;
                 }
                 D(P(lqsa_, "qsa_attn", {}, "qsa_attn"), "qsa attention",
-                  {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(kq_[qi]), A::B(vq_[qi]), A::B(ksc_[qi]), A::B(vsc_[qi]), A::B(p.qids), A::B(p.part), A::V(as)},
+                  {A::B(p.qcur, (size_t) s * G_QOUT * 4), A::B(*kq), A::B(*vq), A::B(*ksc), A::B(*vsc), A::B(p.qids), A::B(p.part), A::V(as)},
                   G_QCHUNKS, G_QKV, 256, (uint32_t) ns);
                 // (it also writes the prepared planes the decode kernels read: the next slice's rows overwrite them)
                 D(P(lqsa_, "qsa_merge", {}, "pb:qsa_merge"), "qsa attention",
@@ -796,6 +816,11 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         const double t3 = now_ms();
         pg_ms_ += t3 - t0;
         pg_tok_ += all;
+        if (prof && p.kcap) {
+            uint32_t* k = p.kstat.as<uint32_t>();
+            std::fprintf(stderr, "strata metal prompt: the picks' pages gathered in VRAM: %.0f of 4 cells copied a slice and layer, at most %u of %zu held, %u times started over\n", k[0] / std::max(1.0, (double) k[2]), k[1], p.kcap, k[3]);
+            k[0] = k[1] = k[2] = k[3] = 0;
+        }
         if (prof) std::fprintf(stderr, "strata metal prompt: %d + %d tokens at %lld: %.0f ms = %.1f tok/s; input rows %.1f, build %.1f, CPU experts %.1f, waiting for the GPU %.1f, for the copies %.1f, for the SSD %.1f, tail %.1f\n",
                                T0, std::max(0, T1), (long long) start, t3 - t0, 1e3 * all / (t3 - t0), t1 - t0, t2 - t1, p.cpu_ms, tm.spin_ms, p.cp_ms, p.rows_ms, tm.wait_ms);
     }

@@ -201,6 +201,7 @@ public:
     // untracked: Metal then lets a copy into the buffer run beside kernels that read other parts of it (tracked, it waits for all of them); the
     // caller keeps the two apart
     Buffer alloc_private(size_t bytes, bool untracked = false);   // handle null: no such block
+    void not_vram(uint64_t bytes) { not_vram_ += bytes; }   // these bytes of alloc_shared are not to count in vram_left (Metal's own count has them)
     uint64_t vram_left() const;                  // recommended working set - what this process has allocated on the device
     uint8_t* copy_staging(size_t bytes);
     void copy_commit(const Buffer& to, const std::vector<Copy>& v);
@@ -352,7 +353,7 @@ private:
     Impl* impl_;
     struct Filler;
     Filler* fill_ = nullptr;
-    uint64_t allocated_ = 0;
+    uint64_t allocated_ = 0, not_vram_ = 0;
     SegTiming seg_tm_;
     int cut_period_ = 0;
     bool safe_math_locked_ = false;

@@ -614,3 +614,58 @@ kernel void qsa_attn_g(device const float4* part [[buffer(0)]], device const flo
     out[i] = s * fast::divide(1.0f, 1.0f + fast::exp(-qfull[(i >> 6) * 128 + 64 + (i & 63)]));
 }
 #endif
+
+// The K/V of a long context stay in RAM: the pages of 4 cells that a slice of the prompt picked go to VRAM, and the picks are renumbered to that copy.
+// The next slices of the group (fresh = 0) keep what is there and add what is new; a copy that is full starts over.
+struct KvArgs { uint pos0, n_tok, n_blocks, fresh, cap; };
+// grid (n_tok * QBUDGET / 256), 256 threads
+kernel void qsa_kv_mark(device const int* ids [[buffer(0)]], device uint* flag [[buffer(1)]], constant KvArgs& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    const uint t = i / QBUDGET, c = i % QBUDGET;
+    if (t < a.n_tok && c < min(a.pos0 + t + 1, uint(QBUDGET))) flag[uint(ids[i]) >> 2] = 1u;
+}
+// slot [page] (0: not in the copy, else 1 + its place), page [k] the k-th to copy, n {the first new place, how many are new, held}; the marks cleared.
+// 1 threadgroup of 1024
+kernel void qsa_kv_slots(device uint* flag [[buffer(0)]], device uint* slot [[buffer(1)]], device uint* page [[buffer(2)]], device uint* n [[buffer(3)]], device uint* stat [[buffer(4)]],
+                         constant KvArgs& a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    enum { GS = 32 };   // simdgroups of 32 lanes.  A constant: with 1024 / threads_per_simdgroup the Radeon's compiler sums S wrongly
+    threadgroup uint S[GS], A[GS];
+    const uint k = (a.n_blocks + 1023) / 1024, id = uint(sg) * 32 + lane, b0 = min(id * k, a.n_blocks), b1 = min(b0 + k, a.n_blocks);
+    const uint held = a.fresh ? 0u : n[2];
+    uint add = 0, all = 0;
+    for (uint b = b0; b < b1; ++b) { all += flag[b]; add += flag[b] != 0u && slot[b] == 0u; }
+    const uint sall = simd_sum(all), sadd = simd_sum(add);
+    if (lane == 0) { A[sg] = sall; S[sg] = sadd; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tadd = 0;
+    for (uint g = 0; g < GS; ++g) tadd += S[g];
+    const bool over = a.fresh || held + tadd > a.cap;
+    const uint first = over ? 0u : held;
+    uint at = simd_prefix_exclusive_sum(over ? all : add), tot = 0;
+    for (uint g = 0; g < GS; ++g) { const uint x = over ? A[g] : S[g]; if (g < sg) at += x; tot += x; }
+    for (uint b = b0; b < b1; ++b) {
+        if (over) slot[b] = 0u;
+        if (flag[b] != 0u) {
+            flag[b] = 0u;
+            if (slot[b] == 0u) { page[at] = b; slot[b] = 1u + first + at++; }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        n[0] = first; n[1] = tot; n[2] = first + tot;
+        stat[0] += tot; stat[1] = max(stat[1], first + tot); stat[2] += 1; stat[3] += !a.fresh && over;
+    }
+}
+// a page a threadgroup.  grid (the most pages there can be), 128 threads
+kernel void qsa_kv_copy(device const uint* n [[buffer(0)]], device const uint* page [[buffer(1)]], device const uint4* kq [[buffer(2)]], device const uint4* vq [[buffer(3)]],
+                        device const half4* ksc [[buffer(4)]], device const half4* vsc [[buffer(5)]], device uint4* kq1 [[buffer(6)]], device uint4* vq1 [[buffer(7)]],
+                        device half4* ksc1 [[buffer(8)]], device half4* vsc1 [[buffer(9)]], uint k [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    if (k >= n[1]) return;
+    const uint b = page[k], s = n[0] + k, W = 4 * QKV * QD / 16;
+    for (uint i = tid; i < W; i += 128) { kq1[s * W + i] = kq[b * W + i]; vq1[s * W + i] = vq[b * W + i]; }
+    if (tid < 4 * QKV) { ksc1[s * 4 * QKV + tid] = ksc[b * 4 * QKV + tid]; vsc1[s * 4 * QKV + tid] = vsc[b * 4 * QKV + tid]; }
+}
+kernel void qsa_kv_renum(device int* ids [[buffer(0)]], device const uint* slot [[buffer(1)]], constant KvArgs& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    const uint t = i / QBUDGET, c = i % QBUDGET;
+    if (t < a.n_tok && c < min(a.pos0 + t + 1, uint(QBUDGET))) { const uint x = uint(ids[i]); ids[i] = int((slot[x >> 2] - 1u) * 4 + (x & 3u)); }
+}

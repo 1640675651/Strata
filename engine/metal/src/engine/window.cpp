@@ -659,6 +659,7 @@ private:
     // reaches it: --max-context 262144 costs what the conversation uses instead of the whole reservation at start.
     // The addresses never move (session pointers and cached graphs stay valid) and the mapping lives as long as the
     // process: unmapping under live Metal handles is the one unsafe thing here.
+    int kv_ram_ = 0;   // the K/V of a long context in RAM: 1 the codes, 2 their scales too
     bool kv_elastic_ = false;
     void* kvmap_ = nullptr;
     size_t kvmap_bytes_ = 0, kvoff_ = 0;
@@ -1436,14 +1437,19 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     st_sc_ = R256(2 * (size_t) MAXC * G_QKV * 4); st_tail_ = R256(TAIL_B); st_dead_ = R256(DEAD_B);
     st_pooled_ = R256(2 * (size_t) MB * G_ID); st_ple_ = R256(PLEH_B);
     // the set-0 view of a new buffer of `bytes` per set (or a plain buffer when there are no batch slots)
+    auto RAM = [&](size_t b) { cx_->not_vram(b); return cx_->alloc_shared(b); };
     auto SV = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0,
-                  bool kv = false) {
-        auto make = [&](size_t b) { return kv && kv_elastic_ ? kv_pool(b) : A(b); };
+                  bool kv = false, bool ram = false) {
+        auto make = [&](size_t b) { return kv && kv_elastic_ ? kv_pool(b) : ram ? RAM(b) : A(b); };
         if (!bigs_ok_) { bigs.push_back(mtl::Buffer()); return make(bytes); }
         if (which == 0) bigs.push_back(make(stride * per * NSET));
         return view_of(bigs.back(), which * stride, bytes);
     };
     kv_elastic_ = std::getenv("STRATA_METAL_KV_ELASTIC") && std::string(std::getenv("STRATA_METAL_KV_ELASTIC")) == "1";
+    // STRATA_METAL_KV_RAM=0/1 (2: the scales too).  Default: a GPU with its own memory keeps the codes in RAM when they would take over 1/8 of it.
+    kv_ram_ = cpu_moe_ && (double) (G_NL / G_QI) * 2 * (double) st_kq_ * (double) NSET > (double) cx_->recommended_working_set() / 8 ? 1 : 0;
+    if (const char* e = std::getenv("STRATA_METAL_KV_RAM")) kv_ram_ = std::atoi(e);
+    if (kv_ram_ && !kv_elastic_) std::fprintf(stderr, "strata metal: the K/V of %d cells in RAM (%.2f GB)\n", MAXC, (double) (G_NL / G_QI) * 2 * (double) st_kq_ * (double) NSET / 1e9);
     if (kv_elastic_) {   // the 12 QSA layers' pools for every set, and the MTP draft layer's (mtp_load, after init)
         auto pg = [](size_t b) { return (b + 16383) / 16384 * 16384; };
         kvmap_bytes_ = 12 * (2 * pg(st_kq_ * NSET) + 2 * pg(st_sc_ * NSET) + pg(st_pooled_ * NSET)) +
@@ -1555,10 +1561,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));   // [set][parity]: the two parities side by side
             ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
         } else {
-            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
-            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
-            ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
-            vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
+            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true, kv_ram_));
+            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true, kv_ram_));
+            ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true, kv_ram_ > 1));
+            vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true, kv_ram_ > 1));
             tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
             dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
             pooled_.push_back(SV(pooledBig_, 2 * (size_t) MB * G_ID, st_pooled_, 1, 0, true));
