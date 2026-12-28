@@ -231,6 +231,18 @@ void CpuGemm::begin(const Layer& L, int T, const uint16_t* x, const int32_t* ids
         left_[(size_t) g].store(cut, std::memory_order_relaxed);
     }
     std::stable_sort(un_.begin(), un_.end(), [&](const Unit& a, const Unit& b) { return (3 + n(a.g)) * (a.hi - a.lo) > (3 + n(b.g)) * (b.hi - b.lo); });
+    // experts with few tokens wait for RAM, the others compute: the former spread evenly among the latter, so that the threads do not all read at once
+    const auto few = [&](const Unit& q) { return wide_of(n(q.g)) == 0; };
+    const auto cost = [&](const Unit& q) { return (double) (3 + n(q.g)) * (q.hi - q.lo); };
+    std::vector<Unit> part[2], mixed;
+    double all[2] = {}, done[2] = {};
+    for (const Unit& q : un_) { part[few(q)].push_back(q); all[few(q)] += cost(q); }
+    for (size_t at[2] = {}; at[0] < part[0].size() || at[1] < part[1].size();) {
+        const int k = at[0] == part[0].size() || (at[1] < part[1].size() && done[1] * all[0] < done[0] * all[1]);
+        done[k] += cost(part[k][at[k]]);
+        mixed.push_back(part[k][at[k]++]);
+    }
+    un_.swap(mixed);
     qa_ = qu_ = qd_ = bc_ = 0;
 }
 
