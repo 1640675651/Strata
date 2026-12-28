@@ -81,7 +81,8 @@ struct Context::Impl {
     std::vector<LibArch> archs;
     std::mutex arch_mu;
     uint64_t arch_hits = 0, arch_misses = 0;
-    id<MTLSharedEvent> ev_gpu = nil, ev_host = nil;   // run_graph_turns
+    id<MTLSharedEvent> ev_gpu = nil, ev_host = nil, ev_out = nil;   // run_graph_turns
+    id<MTLCommandQueue> oq = nil, iq = nil;                         // its copies out and in
     uint64_t ev_turn = 0;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
@@ -1100,10 +1101,10 @@ void Context::pull(const std::vector<Span>& v) {
 void Context::end_sync(std::vector<Span> v) {
     if (impl_->discrete) impl_->end_sync = std::move(v);
 }
-Buffer Context::alloc_private(size_t bytes) {
+Buffer Context::alloc_private(size_t bytes, bool untracked) {
     Buffer r;
     @autoreleasepool {
-        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate | (untracked ? MTLResourceHazardTrackingModeUntracked : 0)];
         if (!b) return r;
         impl_->track(b);
         r.handle = (__bridge_retained void*) b;
@@ -1132,6 +1133,31 @@ void Context::copy_commit(const Buffer& to, const std::vector<Copy>& v) {
         for (const Copy& c : v) [e copyFromBuffer:impl_->cst sourceOffset:c.src toBuffer:B(to) destinationOffset:c.dst size:c.bytes];
         [e endEncoding];
         [impl_->ccb commit];
+    }
+}
+void Context::copy_commit(const Buffer& to, const std::vector<CopyFrom>& v) {
+    if (v.empty()) return;
+    @autoreleasepool {
+        if (impl_->cq == nil) impl_->cq = [impl_->dev newCommandQueue];
+        impl_->ccb = [impl_->cq commandBuffer];
+        id<MTLBlitCommandEncoder> e = [impl_->ccb blitCommandEncoder];
+        for (const CopyFrom& c : v) [e copyFromBuffer:B(*c.from) sourceOffset:c.src toBuffer:B(to) destinationOffset:c.dst size:c.bytes];
+        [e endEncoding];
+        [impl_->ccb commit];
+    }
+}
+void Context::touch_host(const std::vector<Buffer>& v) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [impl_->dev newCommandQueue];
+        id<MTLBuffer> to = [impl_->dev newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+        for (const Buffer& b : v) {
+            id<MTLCommandBuffer> c = [q commandBuffer];
+            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+            [e copyFromBuffer:B(b) sourceOffset:0 toBuffer:to destinationOffset:0 size:256];
+            [e endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+        }
     }
 }
 void Context::copy_wait() {
@@ -2184,15 +2210,16 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
 }
 
 double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
-                                void (*at_cut)(void*, int), void* user) {
+                                void (*at_cut)(void*, int), void* user, const TurnCopies* copies) {
     for (size_t s = 0; s < cuts.size(); ++s)
         if (waits.size() != cuts.size() || waits[s] < cuts[s] || waits[s] > (int) ds.size() || (s > 0 && (cuts[s] < cuts[s - 1] || waits[s] < waits[s - 1]))) {
             std::fprintf(stderr, "mtl: run_graph_turns: bad cut or wait %zu\n", s);
             std::exit(5);
         }
+    if (copies && (copies->out.size() != cuts.size() || copies->in.size() != cuts.size())) { std::fprintf(stderr, "mtl: run_graph_turns: copies for other turns\n"); std::exit(5); }
     @autoreleasepool {
         if (impl_->ev_gpu == nil) { impl_->ev_gpu = [impl_->dev newSharedEvent]; impl_->ev_host = [impl_->dev newSharedEvent]; }
-        id<MTLSharedEvent> eg = impl_->ev_gpu, eh = impl_->ev_host;
+        id<MTLSharedEvent> eg = impl_->ev_gpu, eh = impl_->ev_host, seen = eg;   // seen: what the host's turns wait for
         const uint64_t base = impl_->ev_turn;
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         const double t_enc0 = now_s();
@@ -2218,17 +2245,42 @@ double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vect
         impl_->end_sync.clear();
         impl_->encode_back(cb, impl_->end_live);
         seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
+        const auto blits = [](id<MTLCommandBuffer> c, const std::vector<TurnCopy>& v) {
+            if (v.empty()) return;
+            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+            for (const TurnCopy& x : v) [e copyFromBuffer:B(*x.from) sourceOffset:0 toBuffer:B(*x.to) destinationOffset:0 size:x.bytes];
+            [e endEncoding];
+        };
+        id<MTLCommandBuffer> co = nil;
+        if (copies) {
+            if (impl_->oq == nil) { impl_->oq = [impl_->dev newCommandQueue]; impl_->iq = [impl_->dev newCommandQueue]; impl_->ev_out = [impl_->dev newSharedEvent]; }
+            seen = impl_->ev_out;
+            co = [impl_->oq commandBufferWithUnretainedReferences];
+            for (size_t s = 0; s < cuts.size(); ++s) {
+                [co encodeWaitForEvent:eg value:base + s + 1];
+                blits(co, copies->out[s]);
+                [co encodeSignalEvent:seen value:base + s + 1];
+            }
+            [co commit];
+        }
         [cb commit];
         impl_->touch();
         ++seg_tm_.n_cb;
         seg_tm_.n_dis += ds.size();
         for (size_t s = 0; s < cuts.size(); ++s) {
             const double t0 = now_s();
-            while (eg.signaledValue < base + s + 1)
-                if (cb.status >= MTLCommandBufferStatusCompleted) break;   // an error: reported below
+            while (seen.signaledValue < base + s + 1)
+                if (cb.status >= MTLCommandBufferStatusCompleted || (co != nil && co.status == MTLCommandBufferStatusError)) break;   // an error: reported below
             const double t1 = now_s();
             at_cut(user, (int) s);
-            eh.signaledValue = base + s + 1;
+            if (copies) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> ci = [impl_->iq commandBufferWithUnretainedReferences];
+                    blits(ci, copies->in[s]);
+                    [ci encodeSignalEvent:eh value:base + s + 1];
+                    [ci commit];
+                }
+            } else eh.signaledValue = base + s + 1;
             seg_tm_.spin_ms += (t1 - t0) * 1e3;
             seg_tm_.cut_ms += (now_s() - t1) * 1e3;
             ++seg_tm_.n_cut;
@@ -2240,6 +2292,10 @@ double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vect
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
+        }
+        if (co != nil) {
+            [co waitUntilCompleted];
+            if (co.status != MTLCommandBufferStatusCompleted) { std::fprintf(stderr, "mtl: the copies of a turn failed: %s\n", [[co.error localizedDescription] UTF8String]); std::exit(5); }
         }
         impl_->land(impl_->end_live);
         const double gpu = cb.GPUEndTime - cb.GPUStartTime;

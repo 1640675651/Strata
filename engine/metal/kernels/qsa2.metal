@@ -566,7 +566,7 @@ kernel void qsa_attn_p(device float4* S [[buffer(0)]], constant QsaArgs& a [[buf
     for (uint i = 0; i < 2; ++i) { m[i] = simd_max(m[i]); if (lane == 0) M[sg][i] = m[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < 2; ++i) for (uint g = 0; g < 8; ++g) m[i] = max(m[i], M[g][i]);
-    for (uint k = 0; k < n; ++k) for (uint i = 0; i < 2; ++i) { v[k][i] = exp(v[k][i] - m[i]); l[i] += v[k][i]; }
+    for (uint k = 0; k < n; ++k) for (uint i = 0; i < 2; ++i) { v[k][i] = fast::exp(v[k][i] - m[i]); l[i] += v[k][i]; }
     for (uint i = 0; i < 2; ++i) { l[i] = simd_sum(l[i]); if (lane == 0) L[sg][i] = l[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < 2; ++i) { l[i] = 0.0f; for (uint g = 0; g < 8; ++g) l[i] += L[g][i]; l[i] = 1.0f / l[i]; }
@@ -611,6 +611,6 @@ kernel void qsa_attn_g(device const float4* part [[buffer(0)]], device const flo
                        uint i [[thread_position_in_grid]]) {
     float4 s = part[i];
     for (uint k = 1; k < QBUDGET / QPC; ++k) s += part[k * a.n_tok * QH * 64 + i];
-    out[i] = s * (1.0f / (1.0f + exp(-qfull[(i >> 6) * 128 + 64 + (i & 63)])));
+    out[i] = s * fast::divide(1.0f, 1.0f + fast::exp(-qfull[(i >> 6) * 128 + 64 + (i & 63)]));
 }
 #endif

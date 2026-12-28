@@ -198,10 +198,15 @@ public:
     // a discrete GPU's private memory, and copies into it beside the running graphs (their own queue): the caller fills copy_staging(n)
     // (after copy_wait()), copy_commit() sends it, copy_wait() returns when it has landed.  Nothing may read the targets meanwhile.
     struct Copy { size_t src, dst, bytes; };
-    Buffer alloc_private(size_t bytes);          // handle null: no such block
+    // untracked: Metal then lets a copy into the buffer run beside kernels that read other parts of it (tracked, it waits for all of them); the
+    // caller keeps the two apart
+    Buffer alloc_private(size_t bytes, bool untracked = false);   // handle null: no such block
     uint64_t vram_left() const;                  // recommended working set - what this process has allocated on the device
     uint8_t* copy_staging(size_t bytes);
     void copy_commit(const Buffer& to, const std::vector<Copy>& v);
+    struct CopyFrom { const Buffer* from; size_t src, dst, bytes; };   // the same out of any buffers in RAM (after copy_wait())
+    void copy_commit(const Buffer& to, const std::vector<CopyFrom>& v);
+    void touch_host(const std::vector<Buffer>& v);   // a small copy out of each: the first one out of a wrapped mapping makes macOS wire all its pages (150 MB: 5 ms)
     void copy_wait();
     // [begin, end) byte ranges of host memory copied to VRAM (private storage), bound by their offsets from p; Buffer::ptr stays p
     // fill(dst, off, n): writes the bytes [off, off + n) of the host memory to dst in the form the kernels want them (default: as they are)
@@ -260,8 +265,12 @@ public:
     // The same handshake for turns that overlap: cuts and waits ascending, waits[s] >= cuts[s], and any number of later cuts may lie before
     // waits[s].  The GPU goes on with other work while the host runs its turns, one after another in the order of the cuts.  (The GPU's
     // signals and the host's have an event each: with one, a later cut's signal would let an earlier wait through.)
+    // copies: what the turns read and write goes between VRAM and RAM beside the kernels, on queues of its own: out[s] between cut s and
+    // the host's turn, in[s] between the turn and what waits for it.  Their buffers in VRAM must be untracked (alloc_private).
+    struct TurnCopy { const Buffer *from, *to; size_t bytes; };
+    struct TurnCopies { std::vector<std::vector<TurnCopy>> out, in; };
     double run_graph_turns(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
-                           void (*at_cut)(void*, int), void* user);
+                           void (*at_cut)(void*, int), void* user, const TurnCopies* copies = nullptr);
 
     // WHERE run_graph_seg's WALL TIME GOES, which `gpu` alone cannot say.  The value it returns is
     // `GPUEndTime - GPUStartTime` of the one command buffer, and that span CONTAINS the host's turns: at every

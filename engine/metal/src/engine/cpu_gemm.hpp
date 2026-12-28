@@ -15,9 +15,9 @@ public:
     static bool supported(int gu_type, int d_type, int n_embd, int n_ff);
     void init(const kernels::cpu::NativeFmt& f, int topk, int max_tok);
     int max_tok() const { return M_; }
-    // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t]): begin() on one thread, then work(id) on each of nth threads.  ids < 0:
+    // out[t] = sum_k w[t][k] * expert ids[t][k] (x[t]), x and out in 16-bit floats: begin() on one thread, then work(id) on each of nth threads.  ids < 0:
     // left out
-    void begin(const Layer& L, int T, const float* x, const int32_t* ids, const float* w, float* out, int nth);
+    void begin(const Layer& L, int T, const uint16_t* x, const int32_t* ids, const float* w, uint16_t* out, int nth);
     void work(int id);
 private:
     struct Unit { int g, lo, hi, cut; };
@@ -29,9 +29,10 @@ private:
     std::vector<float> h_;
     Layer L_;
     int T_ = 0, nth_ = 1;
-    const float *x_ = nullptr, *w_ = nullptr;
+    const uint16_t* x_ = nullptr;
+    const float* w_ = nullptr;
     const int32_t* ids_ = nullptr;
-    float* out_ = nullptr;
+    uint16_t* out_ = nullptr;
     std::vector<int> ent_, start_, exp_;  // the picks by expert: ent_[start_[g] .. start_[g + 1]) = token * K + pick of expert exp_[g]
     std::vector<Unit> un_;
     std::vector<std::atomic<int>> left_;  // ranges of an expert's gate/up still open

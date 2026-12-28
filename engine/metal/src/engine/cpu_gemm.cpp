@@ -117,7 +117,7 @@ void CpuGemm::init(const kernels::cpu::NativeFmt& f, int topk, int max_tok) {
     left_ = std::vector<std::atomic<int>>(4096);
 }
 
-void CpuGemm::begin(const Layer& L, int T, const float* x, const int32_t* ids, const float* w, float* out, int nth) {
+void CpuGemm::begin(const Layer& L, int T, const uint16_t* x, const int32_t* ids, const float* w, uint16_t* out, int nth) {
     L_ = L; T_ = T; x_ = x; ids_ = ids; w_ = w; out_ = out; nth_ = nth;
     int ne = 0;
     for (int i = 0; i < T * K_; ++i) ne = std::max(ne, ids[i] + 1);
@@ -151,13 +151,15 @@ void CpuGemm::barrier() {
 void CpuGemm::work(int) {
     alignas(32) Pk4 buf[16];
     static thread_local std::vector<const Act4*> aq;
-    static thread_local std::vector<float> tg, tu;
+    static thread_local std::vector<float> tg, tu, xf;
+    xf.resize((size_t) N_);
     static thread_local std::vector<uint8_t> q8;
     q8.resize(std::max(f_.act_bytes, f_.h_bytes) + 64);
     Act4* act = (Act4*) act_.data();
     Act4* hq = (Act4*) hq_.data();
     for (int t; (t = qa_++) < T_;) {
-        kernels::cpu::native_quant_act(f_, x_ + (size_t) t * N_, q8.data());
+        for (int k = 0; k < N_; k += 8) _mm256_storeu_ps(xf.data() + k, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (x_ + (size_t) t * N_ + k))));
+        kernels::cpu::native_quant_act(f_, xf.data(), q8.data());
         prep4(q8.data(), nba_, act + (size_t) t * nba_);
     }
     barrier();
@@ -215,7 +217,10 @@ void CpuGemm::work(int) {
                 });
             }
         }
-        for (int t = 0; t < T_; ++t) std::memcpy(out_ + (size_t) t * N_ + r, o + (size_t) t * STRIP, (size_t) m * 4);
+        const __m256 top = _mm256_set1_ps(65504.f), low = _mm256_set1_ps(-65504.f);
+        for (int t = 0; t < T_; ++t)
+            for (int j = 0; j < m; j += 8)
+                _mm_storeu_si128((__m128i*) (out_ + (size_t) t * N_ + r + j), _mm256_cvtps_ph(_mm256_max_ps(low, _mm256_min_ps(top, _mm256_load_ps(o + (size_t) t * STRIP + j))), 0));
     }
 }
 
@@ -224,7 +229,7 @@ void CpuGemm::work(int) {
 namespace strata::metal_engine {
 bool CpuGemm::supported(int, int, int, int) { return false; }
 void CpuGemm::init(const kernels::cpu::NativeFmt&, int, int) {}
-void CpuGemm::begin(const Layer&, int, const float*, const int32_t*, const float*, float*, int) {}
+void CpuGemm::begin(const Layer&, int, const uint16_t*, const int32_t*, const float*, uint16_t*, int) {}
 void CpuGemm::work(int) {}
 }  // namespace strata::metal_engine
 #endif

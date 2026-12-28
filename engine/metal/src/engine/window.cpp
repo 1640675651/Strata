@@ -907,6 +907,7 @@ public:
     std::shared_ptr<BigPrompt> bp_;
     int big_rows();              // tokens a group, 0 = not on this Mac / model
     void big_init(int rows);
+    void big_map();
     int big_slots() const;       // the fewest expert slots a prompt can use, 0: none wanted
     bool big_dot_check(std::string& why);
     bool big_q4_check(std::string& why);
@@ -1697,7 +1698,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
     vhead_init();
     fq8_init();
-    if (cpu_moe_) { if (!taps()) big_rows(); xs_open(); }   // (the prompt buffers first: the expert slots take what is left)
+    if (cpu_moe_) { if (!taps()) big_rows(); xs_open(); if (!taps()) big_map(); }   // (the prompt buffers first: the expert slots take what is left)
     std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
                  f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
@@ -3676,7 +3677,7 @@ void Window::xs_open() {
     const int few = big_slots();
     if (n < few && std::getenv("STRATA_METAL_EXPERT_CACHE_MB") == nullptr && (double) cx_->vram_left() - (double) few * blob > 300.0 * 1048576.0) n = few;
     else if (n < 32) { std::fprintf(stderr, "strata metal: no routed experts on the GPU (%.0f MiB free for them)\n", std::max(0.0, left) / 1048576.0); return; }
-    XS_ = cx_->alloc_private((size_t) n * blob);
+    XS_ = cx_->alloc_private((size_t) n * blob, true);
     if (XS_.handle == nullptr) { std::fprintf(stderr, "strata metal: no block of %.0f MiB for the experts on the GPU\n", (double) n * blob / 1048576.0); return; }
     const double t0 = now_ms();
     xs_n_ = n;

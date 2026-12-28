@@ -255,32 +255,36 @@ kernel void pb_xh(device const float4* y [[buffer(0)]], device uint4* q [[buffer
                   device const uint* cnt [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= cnt[0]) return;
     float4 v[8];
-    for (short j = 0; j < 8; ++j) { const float4 g = y[i * 8 + j]; v[j] = g / (1.0f + exp(-g)) * y[a.y / 4 + i * 8 + j]; }
+    for (short j = 0; j < 8; ++j) { const float4 g = y[i * 8 + j]; v[j] = fast::divide(g, 1.0f + fast::exp(-g)) * y[a.y / 4 + i * 8 + j]; }
     uint4 w[2];
     const float2 d = pb_codes(v, w);
     pb_put(q, s, i / a.x, i % a.x, a.x, w[0], w[1], d);
 }
-// parts of a.x * 64 bytes from RAM into the slots, dst in 16 bytes; grid (a.x / 256, parts), 256 threads
-kernel void pb_copy(device const uint4* src [[buffer(0)]], device uint4* slots [[buffer(1)]], device const uint* dst [[buffer(2)]],
-                    constant uint& words [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
-    const uint i = (tg.x * 256 + t) * 4;
-    device const uint4* s = src + ulong(tg.y) * words * 4 + i;
-    device uint4* d = slots + dst[tg.y] + i;
-    const uint4 a = s[0], b = s[1], c = s[2], e = s[3];
-    d[0] = a; d[1] = b; d[2] = c; d[3] = e;
+// what the CPU's turn reads: the experts' input in 16 bits, the picks and their weights; a = (values / 4, picks); 256 threads
+kernel void pb_export(device const float4* x [[buffer(0)]], device const int* ids [[buffer(1)]], device const float* w [[buffer(2)]],
+                      device half4* xo [[buffer(3)]], device int* io [[buffer(4)]], device float* wo [[buffer(5)]], constant uint2& a [[buffer(6)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i < a.x) xo[i] = half4(clamp(x[i], -65504.0f, 65504.0f));
+    if (i < a.y) { io[i] = ids[i]; wo[i] = w[i]; }
 }
 // bo = the CPU's experts + the shared one + this GPU's: map[t][k] = the pick's row in ye, or -1
-kernel void pb_combine(device const float* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
+kernel void pb_combine(device const half* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
                        device float* bo [[buffer(3)]], constant uint2& a [[buffer(4)]], device const float* ye [[buffer(5)]],
                        device const int* map [[buffer(6)]], device const float* wt [[buffer(7)]], uint i [[thread_position_in_grid]]) {
     const uint t = i / a.y, c = i % a.y;
     if (t >= a.x) return;
-    float s = fma(1.0f / (1.0f + exp(-sg[t])), ysh[i], yc[i]);
+    float s = fma(fast::divide(1.0f, 1.0f + fast::exp(-sg[t])), ysh[i], float(yc[i]));
     for (short k = 0; k < GEO_TOPK; ++k) {
         const int e = map[t * GEO_TOPK + k];
         if (e >= 0) s = fma(wt[t * GEO_TOPK + k], ye[uint(e) * a.y + c], s);
     }
     bo[i] = s;
+}
+// the same without experts on this GPU
+kernel void pb_combine0(device const half* yc [[buffer(0)]], device const float* ysh [[buffer(1)]], device const float* sg [[buffer(2)]],
+                        device float* bo [[buffer(3)]], constant uint2& a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    const uint t = i / a.y;
+    if (t < a.x) bo[i] = fma(fast::divide(1.0f, 1.0f + fast::exp(-sg[t])), ysh[i], float(yc[i]));
 }
 // a = (values, slices)
 kernel void ml_sum(device const float* p [[buffer(0)]], device float* y [[buffer(1)]], constant uint2& a [[buffer(2)]],
@@ -296,11 +300,47 @@ template [[host_name("ml_30")]] kernel ml_t ml<MlBf16>;
 template [[host_name("ml_8")]] kernel ml_t ml<MlQ8>;
 template [[host_name("ml_q8p")]] kernel ml_t ml<MlQ8p>;
 
+// ml for the few float matrices with few rows (the router, gates, the indexer's), F32 or BF16.  A simdgroup has 8 rows, their weights read through
+// `constant` as scalars (simd_broadcast_first makes the index one), a lane two of the threadgroup's 64 tokens, whose values go through
+// threadgroup memory 32 at a time.  32 threads for every 8 rows of a threadgroup; grid (ceil(rows / those rows), ceil(cols / 64), slices)
+struct WsF32 { typedef float4 V; static float4 get(V v) { return v; } };
+struct WsBf16 { typedef uint2 V; static float4 get(V v) { return as_type<float4>(uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u)); } };
+template <typename W>
+kernel void mls(constant typename W::V* w0 [[buffer(0)]], device const float4* x0 [[buffer(1)]], device float* y0 [[buffer(2)]],
+                constant MlArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint3 ng [[threadgroups_per_grid]],
+                uint t [[thread_index_in_threadgroup]], uint3 nt [[threads_per_threadgroup]]) {
+    enum { TC = 2, TR = 8 };
+    threadgroup float4 lx[64 * 8];
+    const uint lane = t & 31, k4 = uint(a.K) / 4, nb = uint(a.K) / 32;
+    const uint r0 = simd_broadcast_first(tg.x * (nt.x / 4) + t / 32 * TR), last = uint(a.rows) - 1, c0 = tg.y * 64;
+    const uint b0 = nb * tg.z / ng.z, b1 = nb * (tg.z + 1) / ng.z;
+    float s[TC][TR];
+    for (short c = 0; c < TC; ++c) for (short r = 0; r < TR; ++r) s[c][r] = 0.0f;
+    for (uint b = b0; b < b1; ++b) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = t; i < 64 * 8; i += nt.x) { const uint c = i / 8, j = i % 8; lx[(j * 2 + c % 2) * 32 + c / 2] = x0[min(c0 + c, uint(a.cols) - 1) * k4 + b * 8 + j]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 8; ++j) {
+            float4 u[TC];
+            for (short c = 0; c < TC; ++c) u[c] = lx[(j * 2 + c) * 32 + lane];
+            for (uint r = 0; r < TR; ++r) {
+                const float4 v = W::get(w0[min(r0 + r, last) * k4 + b * 8 + j]);
+                for (short c = 0; c < TC; ++c) s[c][r] = fma(u[c].w, v.w, fma(u[c].z, v.z, fma(u[c].y, v.y, fma(u[c].x, v.x, s[c][r]))));
+            }
+        }
+    }
+    device float* y = y0 + tg.z * uint(a.cols) * uint(a.ldy);
+    for (uint c = 0; c < TC; ++c) if (c0 + lane * TC + c < uint(a.cols))
+        for (uint r = 0; r < TR; ++r) if (r0 + r <= last) y[(c0 + lane * TC + c) * uint(a.ldy) + r0 + r] = s[c][r];
+}
+template [[host_name("mls_0")]] kernel decltype(mls<WsF32>) mls<WsF32>;
+template [[host_name("mls_30")]] kernel decltype(mls<WsBf16>) mls<WsBf16>;
+
 // n values, 256 a threadgroup: lo = silu(lo / hc)
 kernel void pb_silu(device float* lo [[buffer(0)]], constant uint2& a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.x) return;
     const float z = lo[i] / float(a.y);
-    lo[i] = z / (1.0f + exp(-z));
+    lo[i] = fast::divide(z, 1.0f + fast::exp(-z));
 }
 // mixed[t][d] = mean_c xn[t][c][d] * sigmoid(G[t][c][d]); a = (tokens, n_embd, streams)
 kernel void pb_hc_up(device const float* G [[buffer(0)]], device const float* xn [[buffer(1)]], device float* mixed [[buffer(2)]],
@@ -310,13 +350,62 @@ kernel void pb_hc_up(device const float* G [[buffer(0)]], device const float* xn
     float m = 0.0f;
     for (uint c = 0; c < a.z; ++c) {
         const ulong at = (ulong(t) * a.z + c) * a.y + d;
-        m = fma(xn[at], 1.0f / (1.0f + exp(-G[at])), m);
+        m = fma(xn[at], fast::divide(1.0f, 1.0f + fast::exp(-G[at])), m);
     }
     mixed[i] = m / float(a.z);
 }
+// gr.metal's gr_norm for a large group: R += bo * gate, xn = R * w * rms^-1 - in 16 bits for pb_hc_upv, and in 8 bits as pb_q8 leaves them for the
+// matrices, so that nothing is read back from VRAM.  A threadgroup of 64 has one stream of one token, a thread 32 values of it.
+// a = (tokens, n_embd, streams, apply); grid (streams, tokens)
+kernel void pb_hc_norm(device float4* R [[buffer(0)]], device const float4* bo [[buffer(1)]], device const float* inj [[buffer(2)]],
+                       device const float4* wn [[buffer(3)]], device half4* xn [[buffer(4)]], constant uint4& a [[buffer(5)]],
+                       constant float& eps [[buffer(6)]], device uint4* q [[buffer(7)]], device float* s [[buffer(8)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[2];
+    const uint c = tg.x, t = tg.y, n4 = a.y / 4, at = (t * a.z + c) * n4;
+    float4 v[8], w[8];
+    for (uint j = 0; j < 8; ++j) v[j] = R[at + tid * 8 + j];
+    for (uint j = 0; j < 8; ++j) w[j] = wn[c * n4 + tid * 8 + j];
+    if (a.w) {
+        const float g = fast::divide(2.0f, 1.0f + fast::exp(-inj[t * a.z + c] / float(a.z)));
+        float4 b[8];
+        for (uint j = 0; j < 8; ++j) b[j] = bo[t * n4 + tid * 8 + j];
+        for (uint j = 0; j < 8; ++j) v[j] = fma(b[j], g, v[j]);
+        for (uint j = 0; j < 8; ++j) R[at + tid * 8 + j] = v[j];
+    }
+    float4 z = 0.0f;
+    for (short j = 0; j < 8; ++j) z = fma(v[j], v[j], z);
+    const float ss = simd_sum(z.x + z.y + z.z + z.w);
+    if (simd_is_first()) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rs = rsqrt((part[0] + part[1]) / float(a.y) + eps);
+    float4 m = 0.0f;
+    for (short j = 0; j < 8; ++j) { v[j] = v[j] * w[j] * rs; m = max(m, fabs(v[j])); }
+    for (uint j = 0; j < 8; ++j) xn[at + tid * 8 + j] = half4(clamp(v[j], -65504.0f, 65504.0f));
+    const float mx = max(max(m.x, m.y), max(m.z, m.w)), inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    const uint nb = a.y * a.z / 32, k = (t / 8 * nb + c * (a.y / 32) + tid) * 8 + t % 8;
+    for (short h = 0; h < 2; ++h) {
+        uint4 u;
+        for (short j = 0; j < 4; ++j) u[j] = as_type<uint>(char4(rint(v[h * 4 + j] * inv)));
+        q[(k / 8 * 2 + h) * 8 + k % 8] = u;
+    }
+    s[k] = mx / 127.0f;
+}
+// pb_hc_up on that xn, 4 values a thread; a = (values / 4, n_embd / 4, streams)
+kernel void pb_hc_upv(device const float4* G [[buffer(0)]], device const half4* xn [[buffer(1)]], device float4* mixed [[buffer(2)]],
+                      constant uint3& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.x) return;
+    const uint at = i / a.y * a.z * a.y + i % a.y;
+    float4 g[4], x[4];
+    for (uint c = 0; c < 4; ++c) { g[c] = G[at + c * a.y]; x[c] = float4(xn[at + c * a.y]); }
+    float4 m = 0.0f;
+    for (uint c = 0; c < 4; ++c) m = fma(x[c], fast::divide(1.0f, 1.0f + fast::exp(-g[c])), m);
+    mixed[i] = m * 0.25f;
+}
 kernel void pb_swiglu(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]], device float* h [[buffer(2)]],
                       constant uint& n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-    if (i < n) h[i] = g[i] / (1.0f + exp(-g[i])) * u[i];
+    if (i < n) h[i] = fast::divide(g[i], 1.0f + fast::exp(-g[i])) * u[i];
 }
 
 // the PLE convolution's history after a group: the last a.z normed rows of its a.x tokens (older ones from the history before it);
