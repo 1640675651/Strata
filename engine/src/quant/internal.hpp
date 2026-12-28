@@ -34,8 +34,10 @@ inline float ue4m3_formula(uint8_t x) {
     if (x == 0 || x == 0x7F) return 0.0f;
     const int exp = (x >> 3) & 0xF;
     const int man = x & 0x7;
-    const float raw = exp == 0 ? std::ldexp((float) man, -9) : std::ldexp(1.0f + (float) man / 8.0f, exp - 7);
-    return raw * 0.5f;
+    // Use the double overload: Windows icx can emit an unresolved __imp_ldexpf.
+    // The three mantissa bits and power-of-two scaling are exact in both types.
+    const double raw = exp == 0 ? std::ldexp(double(man), -9) : std::ldexp(1.0 + man / 8.0, exp - 7);
+    return static_cast<float>(raw * 0.5);
 }
 struct Ue4m3Table {
     float v[256];
