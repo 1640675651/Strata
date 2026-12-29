@@ -8431,7 +8431,7 @@ int main(int argc, char **argv) try {
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
 #if defined(STRATA_HAVE_Q4S)
-            if (strata::kernels::cpu::expert_layout().sk) sp.set_cpu_pool(&pool);
+            if (strata::kernels::cpu::expert_layout().sk || (o.batch == 0 && stages.empty() && std::getenv("STRATA_PREFILL_CPU_SHARE"))) sp.set_cpu_pool(&pool);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
 #else
             if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
@@ -14938,7 +14938,7 @@ int main(int argc, char **argv) try {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
 #if defined(STRATA_HAVE_Q4S)
-        if (strata::kernels::cpu::expert_layout().sk) prefill.set_cpu_pool(&pool);
+        if (strata::kernels::cpu::expert_layout().sk || std::getenv("STRATA_PREFILL_CPU_SHARE")) prefill.set_cpu_pool(&pool);
 #endif
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
