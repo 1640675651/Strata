@@ -28,6 +28,7 @@
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #ifdef STRATA_HAS_QWEN4_GDN_C16
 #include "b60_mtp_q8_cache.hpp"
@@ -419,6 +420,14 @@ inline int i8_mode(void* cs) {
     const char* e = i8_env();
     if (e != nullptr) return strata::prefill::i8::choose_mode(e, false, false);
     return strata::prefill::i8::choose_mode(nullptr, strata::prefill::i8::battlemage(cs), strata::prefill::i8::available(cs));
+}
+// Keep the original staging budget. Only the 24-slot prefetch was tested.
+inline bool xmx_prefetch_requested() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_PF_XMX_PREFETCH");
+        return value && std::strcmp(value, "24") == 0;
+    }();
+    return enabled;
 }
 // ring sizing happens before any queue is at hand: room for the int8 groups whenever the choice could be on
 inline int stage_slots() {
@@ -1114,6 +1123,10 @@ struct Prefill::Impl {
     std::vector<int32_t> q4s_h_dsts;
     std::vector<float> q4s_cpu_xr;
     std::vector<float> q4s_cpu_out;
+    std::vector<sycl::half> native_x;
+    std::vector<float> native_out;
+    std::vector<uint8_t> native_act;
+    std::vector<strata::kernels::cpu::ExpertJobMulti> native_jobs;
 #endif
     uint16_t* dq_gu[strata::prefill::xmx::kMaxGroup] = {};
     uint16_t* dq_d[strata::prefill::xmx::kMaxGroup] = {};
@@ -5382,6 +5395,41 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
                         }
+                        // Native GGUF prefill: give the least-used misses to the CPU, in the
+                        // trailing rows of Dm. Only stable, pinned blobs are safe to read here.
+                        std::vector<uint8_t> cpu_pick;
+                        std::vector<int> cpu_ids;
+#if defined(STRATA_HAVE_Q4S)
+                        const char* share_env = std::getenv("STRATA_PREFILL_CPU_SHARE");
+                        const double fraction = share_env ? std::clamp(std::atof(share_env), 0.0, 1.0) : 0.0;
+                        if (fraction > 0 && !xmx_prefetch_requested() && cpu_pool_ &&
+                            strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Alchemist &&
+                            m.cache && m.host_res && m.src && !m.pp && !stream_all &&
+                            !use_mmq && !had_gu && !had_d && lay.native && !lay.sk && m.mixed_h && N == 2048 && kFF == 512 &&
+                            T >= 32 && T <= 4096 && (size_t) l < lay.fmt.size()
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                            && !m.pair_live
+#endif
+                            ) {
+                            const auto& fmt = lay.fmt[(size_t) l];
+                            if ((fmt.gu_type == 12 || fmt.gu_type == 13) && (fmt.d_type == 12 || fmt.d_type == 13 || fmt.d_type == 14)) {
+                                const char* limit = std::getenv("STRATA_PREFILL_CPU_SHARE_NT");
+                                const int nt = limit ? std::clamp(std::atoi(limit), 1, 4096) : 8;
+                                int misses = 0;
+                                for (int e = 0; e < m.g->n_expert; ++e) {
+                                    if (m.cnt[e] == 0 || m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                                    ++misses;
+                                    if (m.cnt[e] <= nt && m.src->pinned(l, e)) cpu_ids.push_back(e);
+                                }
+                                std::stable_sort(cpu_ids.begin(), cpu_ids.end(), [&](int a, int b) { return m.cnt[a] < m.cnt[b]; });
+                                cpu_ids.resize(std::min(cpu_ids.size(), (size_t) std::ceil(misses * fraction)));
+                                if (!cpu_ids.empty()) {
+                                    cpu_pick.assign(m.g->n_expert, 0);
+                                    for (int e : cpu_ids) cpu_pick[e] = 1;
+                                }
+                            }
+                        }
+#endif
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         std::vector<char> on_peer;
@@ -5407,11 +5455,12 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         {
                             int32_t r = 0;
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
-                                if (on_peer.empty() || !on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
+                                if ((cpu_pick.empty() || !cpu_pick[e]) && (on_peer.empty() || !on_peer[(size_t) e])) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             // the peer's rows in order_peer's order (peer-held, then peer-streamed): its groups need them contiguous
                             for (int kind = 1; kind <= 2 && !on_peer.empty(); ++kind)
                                 for (int32_t e = 0; e < m.g->n_expert; ++e)
                                     if (on_peer[(size_t) e] == kind) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
+                            for (int e : cpu_ids) { m.off[e] = r; r += m.cnt[e]; }
                             m.off[(size_t) m.g->n_expert] = r;
                         }
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
@@ -5424,7 +5473,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // the experts, in id order: resident ones from VRAM, the others through the staging ring
                         std::vector<int32_t> order, order_peer;
                         for (int32_t e = 0; e < m.g->n_expert; ++e)
-                            if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2))
+                            if (m.cnt[(size_t) e] > 0 && (cpu_pick.empty() || !cpu_pick[e]) && (on_peer.empty() || on_peer[(size_t) e] != 2))
                                 (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
                         for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)   // the peer-streamed ones last:
                             if (on_peer[(size_t) e] == 2) order_peer.push_back(e);        // their copies get the most time
@@ -5518,6 +5567,60 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                          (size_t)T * K * 4);
                         }
                         n_order = order.size();
+#if defined(STRATA_HAVE_Q4S)
+                        // The gather reads m.mixed_h. Copy that input before any temporary
+                        // buffers can be reused. The pool needs a token's quantization just once.
+                        std::future<void> cpu_done;
+                        int64_t cpu_start = T * K;
+                        if (!cpu_ids.empty()) {
+                            using namespace strata::kernels::cpu;
+                            cpu_start = m.off[cpu_ids.front()];
+                            m.native_x.resize((size_t)T * N);
+                            m.native_out.resize((size_t)(T * K - cpu_start) * N);
+                            m.native_act.resize((size_t)T * kNativeActBytes);
+                            m.native_jobs.clear();
+                            std::vector<unsigned char> used(T);
+                            std::vector<int> need_act;
+                            for (int e : cpu_ids) {
+                                const auto* blob = m.src->blob(l,e);
+                                if (!blob) { err = "prefill: missing pinned CPU expert"; return false; }
+                                for (int n = 0; n < m.cnt[e]; n += MAXT) {
+                                    ExpertJobMulti job{};
+                                    job.blob = blob;
+                                    job.nt = std::min<int>(MAXT,m.cnt[e]-n);
+                                    for (int j = 0; j < job.nt; ++j) {
+                                        const int row = m.off[e] + n + j;
+                                        const int token = src_h[row];
+                                        if (!used[token]) { used[token]=1; need_act.push_back(token); }
+                                        job.nact[j] = m.native_act.data() + (size_t)token * kNativeActBytes;
+                                        job.out[j] = m.native_out.data() + (size_t)(row - cpu_start) * N;
+                                    }
+                                    m.native_jobs.push_back(job);
+                                }
+                            }
+                            m.cs->memcpy(m.native_x.data(),m.mixed_h,(size_t)T*N*sizeof(sycl::half)).wait_and_throw();
+                            cpu_done = std::async(std::launch::async,[&,need_act=std::move(need_act),layer=l] {
+                                const auto& fmt = lay.fmt[(size_t)layer];
+                                struct Quant {
+                                    const NativeFmt* fmt;
+                                    const sycl::half* x;
+                                    const int* indices;
+                                    uint8_t* out;
+                                } q{&fmt,m.native_x.data(),need_act.data(),m.native_act.data()};
+                                cpu_pool_->run_range((int)need_act.size(), [](void* c, int i) {
+                                    const auto& q = *static_cast<Quant*>(c);
+                                    const int t = q.indices[i];
+                                    alignas(64) float x[2048];
+                                    for (int j=0;j<2048;++j) x[j] = float(q.x[(size_t)t*2048+j]);
+                                    native_quant_act(*q.fmt,x,q.out+(size_t)t*kNativeActBytes);
+                                },&q);
+                                for (size_t k=0;k<m.native_jobs.size();k+=ExpertPool::kMaxSplitMulti) {
+                                    int count=(int)std::min<size_t>(ExpertPool::kMaxSplitMulti,m.native_jobs.size()-k);
+                                    cpu_pool_->run_split_multi_native(fmt,m.native_jobs.data()+k,count);
+                                }
+                            });
+                        }
+#endif
 #if defined(STRATA_HAVE_Q4S)
                         const bool is_q4s = lay.native && (size_t) l < lay.fmt.size() &&
                                             lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
@@ -6535,7 +6638,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             lay.fmt[(size_t) l].n_embd == 2560 &&
                             (lay.fmt[(size_t) l].gu_type == 16 || lay.fmt[(size_t) l].gu_type == 22 ||
                              lay.fmt[(size_t) l].gu_type == 29);
-                        const bool prefetch_group = bmg_prefetch && fp16_group;
+                        // Reuse the grouped FP16 lookahead for routed XMX on Alchemist.
+                        // Only permanent pinned sources can bypass the transient host stager.
+                        const bool xmx_prefetch = xmx_prefetch_requested() && stage_slots() == 24 && xmx2_only && T >= 128 &&
+                            !stream_all && !m.pp && !m.borrowed && m.host_res && m.cache && m.src &&
+                            lay.native && N == 2048 && kFF == 512 && !l0_direct &&
+                            m.cs->is_in_order() && m.copy->is_in_order() && strata::is_copy_engine_queue(m.copy) &&
+                            strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Alchemist &&
+                            std::all_of(job_of.begin(), job_of.end(), [](int id) { return id < 0; });
+                        if (xmx_prefetch) {
+                            // The router's host readback waited for all previous layer reads.
+                            // Within this layer, the existing owner check protects open groups
+                            // and the used events protect submitted groups on ring wrap.
+                            std::fill_n(m.stage_live, stage_slots(), false);
+                            static std::once_flag logged;
+                            std::call_once(logged, [] {
+                                std::fprintf(stderr, "strata: routed XMX group prefetch, %d staging slots\n", stage_slots());
+                            });
+                        }
+                        const bool prefetch_group = (bmg_prefetch && fp16_group) || xmx_prefetch;
                         // Rows within each expert are in original token order. Its
                         // K reduction depends on the number routed in a reference
                         // panel, not on the expert's total across the physical chunk.
@@ -6660,7 +6781,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #endif
                         auto xflush = [&]() {
                             // The copy queue submitted these slots in expert order. Waiting for the last DMA
-                            // covers all staged weights in this held FP16 group.
+                            // covers all staged weights in this held group.
                             if (prefetch_group && xg_ns) {
                                 pt.mark(kPfWaitCopy, cs);
                                 m.cs->ext_oneapi_submit_barrier({*m.copied[xg_slots[xg_ns - 1]]});
@@ -6878,7 +6999,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }
                             if (xg_ns > 0) {
                                 const int rel = xg_slots[xg_ns - 1];
-                                dpct::sync_barrier(m.used[rel], m.cs);
+                                if (xmx_prefetch) *m.used[rel] = m.cs->ext_oneapi_submit_barrier();
+                                else dpct::sync_barrier(m.used[rel], m.cs);
                                 for (int i = 0; i < xg_ns; ++i) m.used_of[xg_slots[i]] = rel;
                             }
                             xg_n = 0;
@@ -7205,6 +7327,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                         flush_f16();
                         if (stream_all && f16_pairs) give_back(consumed);
+#if defined(STRATA_HAVE_Q4S)
+                        if (cpu_done.valid()) {
+                            cpu_done.get();
+                            m.cs->memcpy(m.Dm + cpu_start * N,m.native_out.data(),m.native_out.size()*sizeof(float)).wait_and_throw();
+                            stats_.experts_cpu += (int64_t)cpu_ids.size();
+                            if (l == 0 || std::getenv("STRATA_CPU_SHARE_TRACE"))
+                                std::fprintf(stderr,"native CPU prefill layer %lld experts %d rows %lld of %lld\n",
+                                             (long long)l,(int)cpu_ids.size(),(long long)(T*K-cpu_start),(long long)(T*K));
+                        }
+#endif
 #ifdef STRATA_HAS_TLA_EXPERT_GU
                         // Resident experts have disjoint input, hidden and output rows, and their
                         // blobs stay pinned through this layer. Intervening staged work can run first.
