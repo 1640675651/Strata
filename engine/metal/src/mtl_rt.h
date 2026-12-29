@@ -282,6 +282,11 @@ public:
     struct TurnCopies { std::vector<std::vector<TurnCopy>> out, in; };
     double run_graph_turns(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, const std::vector<int>& waits,
                            void (*at_cut)(void*, int), void* user, const TurnCopies* copies = nullptr);
+    // For measuring what a turn costs: with stamp_turns, when the GPU reached cut s (at_cut_s) and when wait s was let through (let_go_s), in
+    // seconds; the last copy_commit()'s own time on the GPU (copy_ms, after copy_wait()).
+    bool stamp_turns = false;
+    std::vector<double> at_cut_s, let_go_s;
+    double copy_ms = 0;
 
     // WHERE run_graph_seg's WALL TIME GOES, which `gpu` alone cannot say.  The value it returns is
     // `GPUEndTime - GPUStartTime` of the one command buffer, and that span CONTAINS the host's turns: at every

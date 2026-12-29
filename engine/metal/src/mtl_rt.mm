@@ -1174,6 +1174,7 @@ void Context::copy_wait() {
     if (impl_->ccb == nil) return;
     [impl_->ccb waitUntilCompleted];
     if (impl_->ccb.status != MTLCommandBufferStatusCompleted) { std::fprintf(stderr, "mtl: a copy to VRAM failed: %s\n", [[impl_->ccb.error localizedDescription] UTF8String]); std::exit(5); }
+    copy_ms = (impl_->ccb.GPUEndTime - impl_->ccb.GPUStartTime) * 1e3;
     impl_->ccb = nil;
 }
 Buffer Context::alloc_shared(size_t bytes) {
@@ -2409,6 +2410,18 @@ double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vect
             }
             [co commit];
         }
+        dispatch_queue_t sq = nil;
+        if (stamp_turns) {
+            at_cut_s.assign(cuts.size(), 0.0);
+            let_go_s.assign(cuts.size(), 0.0);
+            sq = dispatch_queue_create("strata.stamps", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+            MTLSharedEventListener* li = [[MTLSharedEventListener alloc] initWithDispatchQueue:sq];
+            double *a = at_cut_s.data(), *g = let_go_s.data();
+            for (size_t s = 0; s < cuts.size(); ++s) {
+                [eg notifyListener:li atValue:base + s + 1 block:^(id<MTLSharedEvent>, uint64_t) { a[s] = now_s(); }];
+                [eh notifyListener:li atValue:base + s + 1 block:^(id<MTLSharedEvent>, uint64_t) { g[s] = now_s(); }];
+            }
+        }
         [cb commit];
         impl_->touch();
         ++seg_tm_.n_cb;
@@ -2434,6 +2447,7 @@ double Context::run_graph_turns(const std::vector<Dispatch>& ds, const std::vect
         impl_->ev_turn = base + cuts.size();
         const double t_wait0 = now_s();
         [cb waitUntilCompleted];
+        if (sq != nil) dispatch_sync(sq, ^{});
         seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);

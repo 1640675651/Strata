@@ -37,6 +37,30 @@ struct Window::BigPrompt {
     std::vector<int32_t> left;                       // the CPU's picks
     std::vector<mtl::Context::CopyFrom> cp;
     std::vector<mtl::Buffer> xw;                     // gate, up and down of every layer as buffers over the file's pages
+    // The cost rule (STRATA_METAL_PROMPT_COSTS=file, off by default): no limits, but this machine's speeds, measured once and read from the file,
+    // so that one prompt always gives one result (=auto: measured at the first start on this Mac, big_measure).  A turn runs beside the GPU's segment; its length is that of the slowest of the CPU's work,
+    // the copies and the segment, and big_split takes the split whose length is least.
+    struct Costs {
+        bool on = false;
+        double cpu0 = 0, cpu1 = 0;                   // ms a turn, ms a token
+        std::map<int, std::array<double, 3>> cpu;    // by format: ms an expert, ms a pick, ms a pick more for the experts of <= 12
+        std::array<double, 4> seg[4] = {};           // the GPU's other work in a segment: ms, ms a token; before a GDN layer, before a QSA layer, behind layer 0, behind the last
+        std::map<int, std::array<double, 2>> gpu;    // by format: ms a tile of 32 picks, ms a pick
+        double cp0 = 0, cp1 = 0;                     // copies: ms a turn, ms a MB
+        double slow = 0;                             // ms a ms of copies costs the segment beside it
+        double eps = 0.02;                           // what a ms of the ones that are not the slowest counts
+        int mode = 0;
+    } cost;
+    struct TurnLog { bool part = false; int at = 0, kind = 0, l, T, fmt, ncp, gexp, gpicks, gtiles, cexp, cpicks, cfew, held; double mb, split_ms, cpu_ms, cp_ms, wait_ms, seg_ms, idle_ms, want_cpu, want_gpu, want_cp; };
+    std::vector<TurnLog> tlog;                       // STRATA_METAL_PROMPT_TURNS=file: every turn's work and times
+    std::vector<TurnLog> seen;                       // the turns big_measure() learns from
+    bool log = std::getenv("STRATA_METAL_PROMPT_TURNS") != nullptr;
+    int cal = std::getenv("STRATA_METAL_PROMPT_CAL") ? std::atoi(std::getenv("STRATA_METAL_PROMPT_CAL")) : 0;   // measuring this machine: a share of its own a turn
+    float cpu_most = -1;                             // big_measure(): the CPU leaves the picks beyond this many a token out (-1: does all)
+    std::string cost_file, cost_key;                 // =auto: where the speeds are kept, and what they were measured on; cost_file set and cost.on false: to be measured
+    double ran[2] = {0, 0};                          // the segment's time each group's last split expects
+    double cpu_avg = 0, want[3] = {};
+    int start = 0;                                   // the cells before the first group
     double cp_ms = 0;                                // waiting for copies at the end of a turn
     int64_t xpicks = 0, xall = 0, xcopied = 0;
     // The PLE rows come from the SSD: a thread of its own reads a chunk's while layer 0 runs, and the next chunk's behind the layers after it.
@@ -147,6 +171,16 @@ void Window::big_init(int rows) {
     const char* xe = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // copies a turn, fewest picks (held, copied); 0,0,0: all on the CPU
     if (xe) std::sscanf(xe, "%d,%d,%d", &p.xup, &p.xmin, &p.xumin);
     p.xup = std::clamp(p.xup, 0, 64);
+    if (const char* f = std::getenv("STRATA_METAL_PROMPT_COSTS"); f && *f && std::string(f) != "0") {
+        std::string file = f;
+        const bool own = file == "auto";
+        if (own) file = big_cost_file();
+        if (!own || !file.empty()) p.cost.on = big_cost_read(file, own ? p.cost_key : "");
+        if (own && !p.cost.on) p.cost = {};
+        if (!own && !p.cost.on) { std::fprintf(stderr, "strata metal: cannot read %s\n", f); std::exit(4); }
+        if (own && p.cost.on) std::fprintf(stderr, "strata metal: this Mac's speeds for the prompt's experts: %s\n", file.c_str());
+        if (const char* m = std::getenv("STRATA_METAL_PROMPT_MODE")) std::sscanf(m, "%d,%lf", &p.cost.mode, &p.cost.eps);
+    }
     p.xcap = XC * rows / 8 * 8;
     std::string wx;
     std::set<int> types;
@@ -289,6 +323,300 @@ bool Window::big_x_check(int type, std::string& why) {
     return true;
 }
 
+// Where =auto keeps the speeds: a file of its own for each GPU, CPU, number of CPU threads, group size and model (its experts' formats and size).
+std::string Window::big_cost_file() {
+    BigPrompt& p = *bp_;
+    std::string dir;
+    if (const char* d = std::getenv("STRATA_METAL_ARCHIVE_DIR"); d && *d) dir = d;
+    else if (const char* h = std::getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/strata-metal";
+    if (dir.empty()) return "";
+    char cpu[128] = {};
+    size_t len = sizeof cpu - 1;
+    (void) sysctlbyname("machdep.cpu.brand_string", cpu, &len, nullptr, 0);
+    uint64_t h = 14695981039346656037ull;
+    const auto mix = [&](uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= v >> (8 * i) & 255; h *= 1099511628211ull; } };
+    mix((uint64_t) f_.file_bytes);
+    for (const auto& L : cm_.layers) { mix((uint64_t) L.f.gu_type); mix((uint64_t) L.f.d_type); mix(L.gs); mix(L.ds); }
+    char m[32];
+    std::snprintf(m, sizeof m, "%016llx", (unsigned long long) h);
+    p.cost_key = "# strata speeds 1 | " + cx_->device_name() + " | " + cpu + " | " + std::to_string(cm_.threads()) + " threads | groups of " + std::to_string(p.MT) + " | model " + m;
+    h = 14695981039346656037ull;
+    for (unsigned char c : p.cost_key) { h ^= c; h *= 1099511628211ull; }
+    std::snprintf(m, sizeof m, "%016llx", (unsigned long long) h);
+    return p.cost_file = dir + "/speeds-" + m + ".txt";
+}
+
+// key: the first line it must have (empty: any file)
+bool Window::big_cost_read(const std::string& file, const std::string& key) {
+    std::FILE* in = std::fopen(file.c_str(), "r");
+    if (!in) return false;
+    std::string text;
+    char line[512];
+    while (std::fgets(line, sizeof line, in)) text += line;
+    std::fclose(in);
+    return big_cost_parse(text, key);
+}
+
+bool Window::big_cost_parse(const std::string& text, const std::string& key) {
+    auto& c = bp_->cost;
+    char line[512], k[32];
+    double v[5];
+    bool ok = key.empty(), cpu = false, gpu = false;
+    for (size_t at = 0, z; at < text.size(); at = z + 1) {
+        z = std::min(text.find('\n', at), text.size());
+        std::snprintf(line, sizeof line, "%s", text.substr(at, z - at).c_str());
+        if (line[0] == '#') { ok = ok || std::string(line).substr(0, std::strcspn(line, "\r\n")) == key; continue; }
+        if (std::sscanf(line, "%31s %lf %lf %lf %lf %lf", k, &v[0], &v[1], &v[2], &v[3], &v[4]) != 6) continue;
+        const std::string w = k;
+        if (w == "cpu") { c.cpu[(int) v[0]] = {v[1], v[2], v[3]}; cpu = true; }
+        else if (w == "gpu") { c.gpu[(int) v[0]] = {v[1], v[2]}; gpu = true; }
+        else if (w == "seg" && v[0] >= 0 && v[0] < 4) c.seg[(int) v[0]] = {v[1], v[2], v[3], v[4]};
+        else if (w == "turn") { c.cpu0 = v[0]; c.cpu1 = v[1]; }
+        else if (w == "copy") { c.cp0 = v[0]; c.cp1 = v[1]; c.slow = v[2]; }
+        else if (w == "rule") { c.eps = v[0]; c.mode = (int) v[1]; }
+    }
+    return ok && cpu && gpu;
+}
+
+// y = X b with b >= 0, robust: rows far off count less.  X by rows, n columns; err: the median error over the median y
+static std::vector<double> big_fit(const std::vector<double>& X, const std::vector<double>& y, size_t n, double& err) {
+    const size_t m = y.size();
+    std::vector<double> s(n, 0.0), w(m, 1.0), b(n, 0.0), r(m);
+    for (size_t i = 0; i < m; ++i) for (size_t j = 0; j < n; ++j) s[j] = std::max(s[j], std::fabs(X[i * n + j]));
+    std::vector<uint8_t> act(n);
+    for (size_t j = 0; j < n; ++j) act[j] = s[j] > 0;
+    const auto median = [](std::vector<double> v) { std::nth_element(v.begin(), v.begin() + (ptrdiff_t) (v.size() / 2), v.end()); return v[v.size() / 2]; };
+    for (int it = 0; it < 40; ++it) {
+        std::vector<size_t> c;
+        for (size_t j = 0; j < n; ++j) if (act[j]) c.push_back(j);
+        const size_t k = c.size();
+        std::vector<double> A(k * (k + 1), 0.0);   // the normal equations, their right side behind each row
+        for (size_t i = 0; i < m; ++i)
+            for (size_t a = 0; a < k; ++a) {
+                const double xa = w[i] * X[i * n + c[a]] / s[c[a]];
+                for (size_t d = 0; d < k; ++d) A[a * (k + 1) + d] += xa * X[i * n + c[d]] / s[c[d]];
+                A[a * (k + 1) + k] += xa * y[i];
+            }
+        for (size_t a = 0; a < k; ++a) A[a * (k + 1) + a] += 1e-9 * (double) m;
+        for (size_t a = 0; a < k; ++a)   // (positive definite: no pivoting)
+            for (size_t d = a + 1; d < k; ++d) {
+                const double f = A[d * (k + 1) + a] / A[a * (k + 1) + a];
+                for (size_t e = a; e <= k; ++e) A[d * (k + 1) + e] -= f * A[a * (k + 1) + e];
+            }
+        std::fill(b.begin(), b.end(), 0.0);
+        for (size_t a = k; a-- > 0;) {
+            double v = A[a * (k + 1) + k];
+            for (size_t d = a + 1; d < k; ++d) v -= A[a * (k + 1) + d] * b[c[d]];
+            b[c[a]] = v / A[a * (k + 1) + a];
+        }
+        bool neg = false;
+        for (size_t j : c) if (b[j] < 0) { act[j] = 0; neg = true; }
+        if (neg) continue;
+        for (size_t i = 0; i < m; ++i) {
+            double v = 0;
+            for (size_t j : c) v += X[i * n + j] / s[j] * b[j];
+            r[i] = std::fabs(y[i] - v);
+        }
+        const double mid = std::max(2 * median(r), 1e-3);
+        for (size_t i = 0; i < m; ++i) w[i] = std::min(1.0, mid / std::max(r[i], 1e-9));
+    }
+    err = median(r) / std::max(1e-9, median(y));
+    for (size_t j = 0; j < n; ++j) b[j] = s[j] > 0 ? std::max(0.0, b[j]) / s[j] : 0.0;
+    return b;
+}
+
+// The speeds from the turns' logs: the CPU's work, the GPU's segments that never waited (an idle Radeon lowers its clock), the copies
+bool Window::big_learn(std::string& o, std::string& why) {
+    BigPrompt& p = *bp_;
+    const auto& S = p.seen;
+    std::map<int, size_t> fm;
+    for (const auto& t : S) fm.emplace(t.fmt, 0);
+    size_t nf = 0;
+    for (auto& f : fm) f.second = nf++;
+    std::vector<double> X, y;
+    double e[3] = {};
+    const size_t nc = 2 + 3 * nf;
+    for (const auto& t : S) {
+        if (t.part) continue;
+        const size_t at = X.size();
+        X.resize(at + nc, 0.0);
+        double* x = X.data() + at;
+        x[0] = 1; x[1] = t.T;
+        x += 2 + 3 * fm[t.fmt];
+        x[0] = t.cexp; x[1] = t.cpicks; x[2] = t.cfew;
+        y.push_back(t.cpu_ms);
+    }
+    const auto c = big_fit(X, y, nc, e[0]);
+    X.clear(); y.clear();
+    int kinds[3] = {};
+    for (size_t i = 0; i + 1 < S.size(); ++i) {
+        const auto& t = S[i];
+        if (!(t.seg_ms > 0) || t.idle_ms >= 1 || t.kind > 2) continue;
+        ++kinds[t.kind];
+        const double k = t.T / 1024.0, x[6] = {t.kind == 0 ? k : 0, t.kind == 1 ? k : 0, t.kind == 2 ? k : 0, (double) t.gtiles, S[i + 1].cp_ms, t.kind == 1 ? k * std::min(t.at, 3072) / 1024.0 : 0};
+        X.insert(X.end(), x, x + 6);
+        y.push_back(t.seg_ms);
+    }
+    const size_t ng = y.size();
+    if (ng < 30 || kinds[0] < 8 || kinds[1] < 4) { why = "the GPU waited in too many steps"; return false; }
+    const auto g = big_fit(X, y, 6, e[1]);
+    X.clear(); y.clear();
+    for (const auto& t : S) if (t.ncp > 0) { X.push_back(1); X.push_back(t.mb); y.push_back(t.cp_ms); }
+    if (y.size() < 20) { why = "too few copies"; return false; }
+    const auto cp = big_fit(X, y, 2, e[2]);
+    std::fprintf(stderr, "strata metal: median error of the speeds: CPU %.1f%%, GPU %.1f%% (%zu steps), copies %.1f%%\n", 100 * e[0], 100 * e[1], ng, 100 * e[2]);
+    if (e[0] > 0.1 || e[1] > 0.1 || e[2] > 0.2 || g[3] <= 0 || cp[1] <= 0) { why = "the times vary too much (is something else running?)"; return false; }
+    for (const auto& f : fm) if (c[2 + 3 * f.second + 1] <= 0) { why = "no CPU speed for one of the formats"; return false; }
+    o = p.cost_key + "\n";
+    char b[256];
+    const auto put = [&](const char* k, double v0, double v1, double v2, double v3, double v4) { std::snprintf(b, sizeof b, "%s %.6g %.6g %.6g %.6g %.6g\n", k, v0, v1, v2, v3, v4); o += b; };
+    put("turn", c[0], c[1], 0, 0, 0);
+    for (const auto& f : fm) { const double* x = c.data() + 2 + 3 * f.second; put("cpu", f.first, x[0], x[1], x[2], 0); }
+    put("seg", 0, 0, g[0] / 1024, 0, 3072);
+    put("seg", 1, 0, g[1] / 1024, g[5] / 1024, 3072);
+    put("seg", 2, 0, (kinds[2] > 0 ? g[2] : 3 * g[0]) / 1024, 0, 3072);   // (behind layer 0: the PLE too, about three times the usual)
+    put("seg", 3, 0, g[0] / 1024, 0, 0);
+    for (const auto& f : fm) put("gpu", f.first, g[3], 0, 0, 0);
+    put("copy", cp[0], cp[1], g[4], 0, 0);
+    put("rule", 0.02, 1, 0, 0, 0);
+    return true;
+}
+
+// a file of its own, then renamed: another start never reads half of it
+static bool big_keep(const std::string& file, const std::string& text) {
+    const std::string tmp = file + "." + std::to_string(getpid());
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f) ok = std::fclose(f) == 0 && ok;
+    ok = ok && std::rename(tmp.c_str(), file.c_str()) == 0;
+    if (!ok) std::remove(tmp.c_str());
+    return ok;
+}
+
+// STRATA_METAL_PROMPT_COSTS=auto at the first start on this machine: a made-up prompt with a random share of the experts a turn, whose times
+// give the speeds.  Then everything is as before it: the running state, the experts in the slots and their counts.
+bool Window::big_measure(std::string& err) {
+    if (!bp_ || bp_->cost.on || bp_->cost_file.empty()) return true;
+    BigPrompt& p = *bp_;
+    const int MT = p.MT;
+    std::string why;
+    if (!p.xs || xs_n_ == 0 || p.xup == 0) why = "no experts on the GPU";
+    else if (max_cells_ < 2 * MT + 8) why = "the context is too short";
+    if (!why.empty()) { std::fprintf(stderr, "strata metal: this Mac's speeds are not measured: %s\n", why.c_str()); return true; }
+    std::fprintf(stderr, "strata metal: measuring this Mac's speeds for prompts, once ...\n");
+    const double t0 = now_ms(), pg = pg_ms_;
+    const int64_t pt = pg_tok_;
+    strata::core::SessionState& ss = *ss_;
+    const int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    const ExpertSlots keep = xs_;
+    const int cal = p.cal;
+    const bool log = p.log;
+    p.log = true;
+    std::vector<int32_t> tok((size_t) (2 * MT));
+    uint32_t z = 2463534242u;
+    bool ok = true;
+    xs_lend(false);
+    // The first round only wakes everything up.  Then, from an empty context and from a longer one, the CPU's speed and the copies'; and the GPU's,
+    // beside a CPU with little to do, less still if the GPU waited for it.
+    const int64_t far = std::min<int64_t>(2 * MT, (max_cells_ - 2 * MT - 8) / 64 * 64);
+    const struct { int64_t at; int cal; float most; } rounds[] = {{0, 1, -1}, {0, 7, -1}, {far, 3, -1}, {0, 5, 1}, {far, 9, 1}, {0, 5, 0}, {far, 9, 0}};
+    int clean = 0;
+    for (size_t i = 0; i < std::size(rounds) && ok; ++i) {
+        if (i == 5 && clean >= 80) break;
+        for (auto& t : tok) { z ^= z << 13; z ^= z >> 17; z ^= z << 5; t = (int32_t) (z % (uint32_t) std::min<int64_t>(n_vocab_, 100000)); }
+        p.cal = rounds[i].cal;
+        p.cpu_most = rounds[i].most;
+        ok = big_chunk(tok.data(), MT, MT, rounds[i].at, err);
+        if (i == 0) continue;
+        p.seen.insert(p.seen.end(), p.tlog.begin(), p.tlog.end());
+        for (const auto& t : p.tlog) clean += t.part && t.seg_ms > 0 && t.idle_ms < 1;
+    }
+    p.cpu_most = -1;
+    big_read_end();
+    p.cal = cal; p.log = log;
+    pg_ms_ = pg; pg_tok_ = pt;
+    if (!ok) return false;
+    // back to the start
+    reset();
+    ss.ple_prev[0] = prev[0]; ss.ple_prev[1] = prev[1];
+    if (xs_job_.valid()) xs_job_.get();
+    cx_->copy_wait();
+    xs_ = keep;
+    std::vector<ExpertSlots::Swap> v;
+    for (int s = 0; s < xs_n_; ++s) if (xs_.pair_of[(size_t) s] >= 0) v.push_back({xs_.pair_of[(size_t) s], s});
+    for (size_t i = 0; i < v.size(); i += 32) xs_copy({v.begin() + (ptrdiff_t) i, v.begin() + (ptrdiff_t) std::min(v.size(), i + 32)}, false);
+    cx_->copy_wait();
+    xs_smap();
+    std::fill(p.score.begin(), p.score.end(), 0.0f);
+    p.roll = 0;
+    for (auto& g : p.g) g.uses.clear();
+    p.tlog.clear();
+    std::string text;
+    if (big_learn(text, why) && big_cost_parse(text, p.cost_key)) {
+        p.cost.on = true;
+        if (const char* m = std::getenv("STRATA_METAL_PROMPT_MODE")) std::sscanf(m, "%d,%lf", &p.cost.mode, &p.cost.eps);
+        if (big_keep(p.cost_file, text)) std::fprintf(stderr, "strata metal: measured in %.1f s, kept in %s (delete it to measure again)\n", (now_ms() - t0) / 1e3, p.cost_file.c_str());
+        else std::fprintf(stderr, "strata metal: measured in %.1f s, but %s cannot be written: the next start measures again\n", (now_ms() - t0) / 1e3, p.cost_file.c_str());
+    } else {
+        p.cost = {};
+        std::fprintf(stderr, "strata metal: this Mac's speeds were not kept: %s; the prompt's usual limits are used, the next start tries again\n", why.c_str());
+    }
+    p.seen.clear();
+    p.seen.shrink_to_fit();
+    return true;
+}
+
+// The cost rule: the experts (of `order`, busiest first) the GPU does.  k = the missing ones copied, m = the held ones, each the busiest: the pair with
+// the shortest turn, by this machine's speeds.  Nothing here depends on how large the VRAM is, only on what it holds.
+std::vector<uint8_t> Window::big_cost(int l, int gi, const std::vector<int>& n, const std::vector<int>& order, int room) {
+    BigPrompt& p = *bp_;
+    const auto& L = cm_.layers[(size_t) l];
+    const auto& c = p.cost;
+    const int fmt = L.f.gu_type * 100 + L.f.d_type, T = p.g[gi].T;
+    const auto cf = c.cpu.count(fmt) ? c.cpu.at(fmt) : c.cpu.begin()->second;
+    const auto gf = c.gpu.count(fmt) ? c.gpu.at(fmt) : c.gpu.begin()->second;
+    const double mb = (2.0 * L.gs + L.ds) / 1e6;
+    const auto cpu_of = [&](int e) { const int x = n[(size_t) e]; return cf[0] + (cf[1] + (x <= 12 ? cf[2] : 0.0)) * x; };
+    const auto gpu_of = [&](int e) { const int x = n[(size_t) e]; return gf[0] * ((x + 31) / 32) + gf[1] * x; };
+    std::vector<int> in, out;   // held, missing
+    double all = c.cpu0 + c.cpu1 * T;
+    for (int e : order) { all += cpu_of(e); (xs_.slot_of[(size_t) l * nexp_ + e] >= 0 ? in : out).push_back(e); }
+    if ((int) out.size() > p.xup) out.resize((size_t) p.xup);
+    // what the CPU is rid of, what the GPU gets and the rows it takes, for the first i of a list
+    struct Sum { double cpu = 0, gpu = 0; int rows = 0; };
+    const auto sums = [&](const std::vector<int>& v) {
+        std::vector<Sum> s(v.size() + 1);
+        for (size_t i = 0; i < v.size(); ++i) s[i + 1] = {s[i].cpu + cpu_of(v[i]), s[i].gpu + gpu_of(v[i]), s[i].rows + (n[(size_t) v[i]] + 7) / 8 * 8};
+        return s;
+    };
+    const auto a = sums(in), b = sums(out);
+    const auto& sg = c.seg[l == G_NL - 1 ? 3 : l == 0 ? 2 : (l + 1) % G_QI == G_QI - 1 ? 1 : 0];
+    const double at = std::min((double) (p.start + (gi ? p.g[0].T : 0) + T), sg[3]);   // cells the attention reaches
+    const double base = sg[0] + (sg[1] + sg[2] * at / 1024) * T, beside = p.ran[1 - gi];   // beside: the segment that runs during this turn
+    double best = 1e30, w[3] = {};
+    size_t bm = 0, bk = 0;
+    for (size_t k = 0; k < b.size(); ++k)
+        for (size_t m = 0; m < a.size(); ++m) {
+            if (a[m].rows + b[k].rows > room) break;
+            const double cpu = all - a[m].cpu - b[k].cpu, gpu = base + a[m].gpu + b[k].gpu, cp = k ? c.cp0 + c.cp1 * mb * (double) k : 0.0;
+            double t;
+            if (c.mode == 0) t = std::max({cpu, gpu + c.slow * cp, cp});                                           // the turn and its own segment alike
+            else t = std::max({cpu, cp, beside + c.slow * cp}) + std::max(gpu, p.cpu_avg > 0 ? p.cpu_avg : cpu);        // this turn, and the next one beside the segment
+            t += c.eps * (cpu + gpu + cp);
+            if (t < best) { best = t; bm = m; bk = k; w[0] = cpu; w[1] = gpu; w[2] = cp; }
+        }
+    std::vector<uint8_t> r((size_t) nexp_, 0);
+    for (size_t i = 0; i < bm; ++i) r[(size_t) in[i]] = 1;
+    for (size_t i = 0; i < bk; ++i) r[(size_t) out[i]] = 1;
+    p.ran[gi] = w[1];
+    const double x = std::max(w[0], w[2]);
+    p.cpu_avg = p.cpu_avg > 0 ? 0.8 * p.cpu_avg + 0.2 * x : x;
+    std::copy(w, w + 3, p.want);
+    return r;
+}
+
 // which picks of a layer the GPU does: the lists for its kernels, the copies (p.cp), and the CPU's picks (p.left)
 void Window::big_split(int l, int gi) {
     BigPrompt& p = *bp_;
@@ -311,16 +639,20 @@ void Window::big_split(int l, int gi) {
     // The GPU's share: picks a token at most, so that the CPU's turn takes about as long as the segment beside it (measured at 1024 tokens a group,
     // where 3.6 to 5.6 for the turns next to an attention layer made no difference).  Fixed, not timed: one prompt always gives one result.
     // More where the CPU's kernels are slower for the layer's formats (sweep at 6144 tokens, a file of IQ4_XS, Q4_K, Q5_K and Q6_K experts).
-    const float share = L.f.gu_type == ref::IQ4_XS ? 5.6f : L.f.gu_type == ref::Q4_K ? 4.6f : 5.2f;
-    int room = std::min(p.xcap, (int) (share * (float) g.T)), ncp = 0;
+    float share = L.f.gu_type == ref::IQ4_XS ? 5.6f : L.f.gu_type == ref::Q4_K ? 4.6f : 5.2f;
+    const int cal = p.cal;
+    if (cal > 0) share = cal > 100 ? 3.0f + 3.0f * (float) (((uint32_t) (l * 2 + gi + 1) * 2654435761u * (uint32_t) cal) >> 16) / 65536.0f : 0.25f + 5.5f * (float) (((uint32_t) (l * 2 + gi + 1) * 2654435761u * (uint32_t) cal) >> 16) / 65536.0f;
+    int room = p.cost.on && !cal ? p.xcap : std::min(p.xcap, (int) (share * (float) g.T)), ncp = 0;
     size_t nc = 0;
     const size_t R = std::max<size_t>(1, std::min(S, (size_t) p.xup * 2));
     std::vector<int> row((size_t) nexp_, -1);
+    std::vector<uint8_t> pick;
+    if (p.cost.on && !cal) pick = big_cost(l, gi, n, order, room);
     for (int e : order) {
         const int c = n[(size_t) e], c8 = (c + 7) / 8 * 8, pr = l * nexp_ + e;   // (an expert's picks take rows in groups of 8)
         if (c8 > room) continue;
-        if (xs_.slot_of[(size_t) pr] >= 0) { if (c >= p.xmin) { mine.push_back(e); room -= c8; } continue; }
-        if (ncp >= p.xup || c < p.xumin) continue;
+        if (xs_.slot_of[(size_t) pr] >= 0) { if (!pick.empty() ? pick[(size_t) e] != 0 : c >= p.xmin) { mine.push_back(e); room -= c8; } continue; }
+        if (ncp >= p.xup || (!pick.empty() ? !pick[(size_t) e] : c < p.xumin)) continue;
         const auto use = [&](int s) { const int q = xs_.pair_of[(size_t) s]; return q < 0 ? -1.0f : p.score[(size_t) q]; };
         // the slot of the main area used least, if this expert is used more; else the next one of the last few slots, which are taken in turn (for
         // this group and the one beside it), so that a long context's few slots do not end the copies once busy experts fill them
@@ -374,11 +706,31 @@ void Window::big_split(int l, int gi) {
         p.left[(size_t) i] = r < 0 ? e : -1;
         if (r >= 0) { tok[r] = i / TOPK; ++row[(size_t) e]; }
     }
+    if (p.cpu_most >= 0) {   // measuring the GPU: a CPU that is done early, however slow it is
+        int most = (int) (p.cpu_most * (float) g.T);
+        std::vector<uint8_t> does((size_t) nexp_, 0);
+        for (int e : order) if (row[(size_t) e] < 0 && n[(size_t) e] <= most) { does[(size_t) e] = 1; most -= n[(size_t) e]; }
+        for (int i = 0; i < np; ++i) if (p.left[(size_t) i] >= 0 && !does[(size_t) p.left[(size_t) i]]) p.left[(size_t) i] = -1;
+    }
     // grids: (none), gate and up, h, down; h's blocks; the grid of the input's columns and their blocks
     const uint32_t nh = at * (uint32_t) (NFF / 32), nx = at * (uint32_t) (N / 32);
     const uint32_t gr[17] = {0, 0, 0, (uint32_t) NFF / 64, nt, 2, (nh + 255) / 256, 1, 1, (uint32_t) N / 64, nt, 1, nh, (nx + 255) / 256, 1, 1, nx};
     std::memcpy(g.xg.ptr, gr, sizeof gr);
     p.xpicks += did; p.xall += np; p.xcopied += ncp;
+    if (p.log) {
+        BigPrompt::TurnLog t{};
+        t.part = p.cpu_most >= 0;
+        t.at = p.start + (gi ? p.g[0].T : 0) + g.T; t.l = l; t.T = g.T; t.fmt = L.f.gu_type * 100 + L.f.d_type; t.ncp = ncp; t.gexp = (int) mine.size(); t.gpicks = (int) did; t.gtiles = (int) nt;
+        t.mb = ncp * (2.0 * L.gs + L.ds) / 1e6;
+        for (int e : order) {
+            t.held += xs_.slot_of[(size_t) l * nexp_ + e] >= 0;
+            if (row[(size_t) e] >= 0) continue;
+            ++t.cexp; t.cpicks += n[(size_t) e];
+            if (n[(size_t) e] <= 12) t.cfew += n[(size_t) e];
+        }
+        t.want_cpu = p.want[0]; t.want_gpu = p.want[1]; t.want_cp = p.want[2];
+        p.tlog.push_back(t);
+    }
 }
 
 // STRATA_METAL_EXPERT_CHECK=1 with STRATA_METAL_PROMPT_OPPROF=1: some of the GPU's picks of turn s, and the same ones by the CPU's kernels,
@@ -431,6 +783,8 @@ void Window::big_turn(int s) {
     const auto& L = cm_.layers[(size_t) l];
     if (p.xs) big_split(l, s % p.ng);
     else p.cp.clear();
+    const double tb = now_ms();
+    cx_->copy_ms = 0;
     cx_->copy_commit(XS_, p.cp);
     p.cpu.begin({L.gate, L.up, L.down, &L.f}, g.T, g.cx.as<uint16_t>(), p.xs ? p.left.data() : g.ci.as<int32_t>(), g.cw.as<float>(), g.cy.as<uint16_t>(), cm_.threads());
     cm_.parallel([&](int id) {
@@ -445,6 +799,7 @@ void Window::big_turn(int s) {
     const double tw = now_ms();
     cx_->copy_wait();
     p.cp_ms += now_ms() - tw;
+    if (!p.tlog.empty()) { auto& t = p.tlog.back(); t.split_ms = tb - t0; t.cpu_ms = tw - tb; t.wait_ms = now_ms() - tw; t.cp_ms = cx_->copy_ms; }
     p.cpu_ms += tw - t0;
     if (l == 0 && ple_on_) {   // the group's next step needs its rows
         const double t1 = now_ms();
@@ -816,6 +1171,8 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
         xs_.land();
         for (float& x : p.score) x *= 0.5f;
         for (auto& g : p.g) g.uses.clear();
+        p.start = (int) start; p.tlog.clear(); p.ran[0] = p.ran[1] = p.cpu_avg = 0;
+        cx_->stamp_turns = p.ng == 2 && p.log;
         p.xpicks = p.xall = p.xcopied = 0;
     }
     // what the host reads afterwards: the last PLE rows and the indexer tails
@@ -864,6 +1221,20 @@ bool Window::big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std
             if (fill) cx_->set_seg_fill(0);
         }
         const auto tm = cx_->seg_timing();
+        if (cx_->stamp_turns && !p.tlog.empty()) {
+            static const char* fn = std::getenv("STRATA_METAL_PROMPT_TURNS");
+            static std::FILE* f = fn ? std::fopen(fn, "w") : nullptr;
+            const auto &c = cx_->at_cut_s, &g = cx_->let_go_s;
+            for (size_t i = 0; i < p.tlog.size(); ++i) {
+                auto& t = p.tlog[i];
+                const bool in = i + 2 < c.size();
+                t.seg_ms = in ? 1e3 * (c[i + 2] - std::max(c[i + 1], g[i])) : 0.0;   // the group's experts and its next layer, to the cut there
+                t.idle_ms = in ? 1e3 * std::max(0.0, g[i] - c[i + 1]) : 0.0;
+                t.kind = t.l == G_NL - 1 ? 3 : t.l == 0 ? 2 : (t.l + 1) % G_QI == G_QI - 1 ? 1 : 0;
+                if (f) std::fprintf(f, "%d %d %d %d %d %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %d %.3f %d\n", t.l, t.T, t.fmt, t.ncp, t.gexp, t.gpicks, t.gtiles, t.cexp, t.cpicks, t.cfew, t.held, t.mb, t.split_ms, t.cpu_ms, t.cp_ms, t.wait_ms, t.seg_ms, t.want_cpu, t.want_gpu, t.want_cp, t.kind, t.idle_ms, t.at);
+            }
+            if (f) std::fflush(f);
+        }
         const double t3 = now_ms();
         pg_ms_ += t3 - t0;
         pg_tok_ += all;

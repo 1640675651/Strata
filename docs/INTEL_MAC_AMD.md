@@ -251,6 +251,7 @@ All are environment variables. The defaults are what we measured as best on this
 | `STRATA_METAL_PROMPT_CHUNK` | tokens in a prompt group; `0` = the old path with 8 tokens |
 | `STRATA_METAL_PROMPT_PAIR=0` | one prompt group at a time |
 | `STRATA_METAL_PROMPT_EXPERTS=0,0,0` | no routed experts on the Radeon while reading |
+| `STRATA_METAL_PROMPT_COSTS=auto` | share the prompt's experts between CPU and Radeon by this Mac's speeds instead of fixed limits. They are measured at the first start (19 s with 8 threads) and kept in `~/.cache/strata-metal/speeds-*.txt`, one file for each number of CPU threads; delete it to measure again. Off by default |
 | `STRATA_METAL_PROMPT_ATTN=0` | the old attention kernel for prompts |
 | `STRATA_METAL_KV_RAM` | K/V in RAM: `0` no, `1` the codes, `2` their scales too. Default: `1` for windows of about 64K and more |
 | `STRATA_METAL_DP4A=0` | no 8-bit dot products |

@@ -954,6 +954,12 @@ public:
     bool big_dot_check(std::string& why);
     bool big_x_check(int type, std::string& why);
     void big_split(int l, int gi);
+    std::vector<uint8_t> big_cost(int l, int gi, const std::vector<int>& n, const std::vector<int>& order, int room);
+    std::string big_cost_file();
+    bool big_cost_read(const std::string& file, const std::string& key);
+    bool big_cost_parse(const std::string& text, const std::string& key);
+    bool big_learn(std::string& text, std::string& why);
+    bool big_measure(std::string& err);
     void big_check(int s);
     void big_turn(int s);
     bool big_chunk(const int32_t* tokens, int T0, int T1, int64_t start, std::string& err);
@@ -1785,7 +1791,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
                  f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
-    return true;
+    return big_measure(err);
 }
 
 bool Window::cpu_moe_open(std::string& err) {
