@@ -36,6 +36,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_math.hpp"
 #include "strata/sycl_queue.hpp"
+#include "strata/intel_xe_lpg.hpp"
 #include "strata/kqp_b70.hpp"
 #include "../../qwen4_bmg.hpp"
 #include "strata/workload_trace.hpp"
@@ -1650,7 +1651,7 @@ inline bool mmvq_large_grf(dpct::queue_ptr s) {
     static const bool v = [s] {
         const char* e = std::getenv("STRATA_MMVQ_LARGE_GRF");
         if (e != nullptr) return std::atoi(e) != 0;
-        return strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Alchemist;
+        return strata::intel_gpu_large_grf_default(s->get_device());   // Arc A-series and Xe-LPG (strata/intel_xe_lpg.hpp)
     }();
     return v;
 }

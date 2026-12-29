@@ -203,6 +203,28 @@ RAM. On both Linux (#6448) and Windows (#4712) the engine plans such a GPU as on
 > a code prompt and 20.4 on the answer to a 6K prompt (19.1 and 13.3 before this planning, with a cache of 8,400-13,400 slots
 > and a 19-25 GiB mirror). A 6K prompt is read at about 335 tok/s, against about 394 before.
 
+**Xe-LPG (the graphics of Meteor Lake and Arrow Lake processors).** These GPUs have the EUs of the Arc A-series without its
+matrix units, and the engine does not class them as Alchemist. Decode gets two defaults of its own there: the GDN recurrence
+with one work-item per state column (`STRATA_GDN_XE_DECODE`, also on for Arc A-series) and 256 registers per thread for the
+hyper-connection and wide kernels (`STRATA_GR_LARGE_GRF`, `STRATA_MMVQ_LARGE_GRF`, the A-series defaults).
+`STRATA_INTEL_GEN=unknown` takes the register default off again. The batched prompt path needs the matrix units and does not
+run on these GPUs: a `--short-read` above the context reads the whole prompt through decode windows. The engine is a source
+build without `AOT=`; no package carries it.
+
+> **Measured on:** Arrow Lake-HX graphics (8086:7d67, 64 EUs), Core Ultra 9 275HX, 32 GB DDR5 shared, Windows 11, oneAPI
+> 2026.1 SPIR-V build of 464a7bd, Qwen4-35B-A3B UD-IQ4_XS, `--expert-cache auto --stream-experts --short-read 100000
+> --max-context 32768`, `STRATA_UMA_HEADROOM_GIB=8` (6,100-6,300 of 10,240 experts cached), four short chats of 24-60 tokens.
+
+| Engine | Decode window | Decode | Prompts of 29-34 tokens |
+| --- | --- | --- | --- |
+| Before | 309-322 ms | 3.2-3.3 tok/s | 10.1-10.6 tok/s |
+| GDN recurrence per column | 211-223 ms | 4.6-5.0 tok/s | 9.7-10.5 tok/s |
+| and 256 registers per thread | 136-148 ms | 6.9-7.7 tok/s | 15.7-16.3 tok/s |
+
+The recurrence kernel takes 144 us per launch against 3,385 before (95.6 against 505 on an Arc A770), with the same state and
+outputs bit for bit (`STRATA_GDN_XE_CHECK`). `STRATA_GR_MORE_GROUPS=1`, the third A-series default, is neutral on this GPU
+(139-150 ms) and stays off. `STRATA_INTEL_GEN=battlemage` does not run there (the first window times out at layer 0).
+
 ## Windows
 
 `strata-inkling` (`engine/src/inkling2`) builds and runs natively on Windows 11 with Visual Studio 2022 Build Tools and the Intel oneAPI DPC++ compiler (`icx` 2026.1 or newer, plus `ocloc` for Battlemage AOT targets). No oneMKL installation is needed (`-DSTRATA_SYCL_NO_ONEMKL=ON`): all dense, MoE (`.strata` SQ-20 and GGUF `IQ3_S` / `GSQ-RCO` / `UD-Q4_K_XL`), FlashPrefill, Split-K FlashDecoding, and VNNI `joint_matrix` XMX kernels are native `SG16` / `SG32` SYCL.

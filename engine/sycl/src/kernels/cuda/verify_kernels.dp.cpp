@@ -2422,6 +2422,81 @@ void gdn_step_norm_qkreg(float* state, const float* h, int conv_channels, const 
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out);
 
 
+// The recurrence for Intel GPUs that are not Battlemage (Xe-LPG integrated graphics, Arc A-series), STRATA_GDN_XE_DECODE.
+// gdn_step_norm_multi_kernel holds a column's 128 state values in the registers of four work-items at sub-group size
+// 32 and synchronizes a 512-item work-group four times per token. Here one work-item owns one state column: it reads
+// the column from the state and, when the launch commits (STORE), updates it in place. A work-group is one head (128
+// columns) and meets once per token, for the output norm. The sums keep the order of gdn_step_norm_multi_kernel: four
+// chains of 32 rows added in order, and the norm as four trees of 32 columns.
+// Without STORE the state is read only, so the launch must have one token (the launcher checks it).
+template <bool STORE>
+__dpct_inline__ void gdn_step_norm_xe_kernel(
+    sycl::nd_item<2> it, float *__restrict__ state, const float *__restrict__ hbuf, int C,
+    const float *__restrict__ gate, const float *__restrict__ beta, const float *__restrict__ z,
+    const float *__restrict__ gamma, float eps, float *__restrict__ y, int h_k, int h_v, int T,
+    const int32_t *__restrict__ n_keep, int t_out_begin) {
+    auto &sqv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(it.get_group());
+    const int head = (int) it.get_group(0);
+    const int col = (int) it.get_local_id(1);
+    const int qh = head % h_k;
+    const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
+    const int value_dim = S * h_v;
+    const int n = STORE ? *n_keep : T;
+    const size_t row_stride = (size_t) h_v * S;
+    float* base = state + (size_t) head * S + col;   // row r of this column: base[r * row_stride]
+    const float gam = gamma[col];
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        const float* kp = ht + qk + qh * S;
+        const float* qp = ht + qh * S;
+        const bool need_out = t >= t_out_begin;
+        const float g = sycl::native::exp(gate[(size_t) t * h_v + head]);
+        float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
+        for (int r = 0; r < RPG; ++r) {
+            kv0 = sycl::fma(base[(size_t) r * row_stride], kp[r], kv0);
+            kv1 = sycl::fma(base[(size_t) (r + RPG) * row_stride], kp[r + RPG], kv1);
+            kv2 = sycl::fma(base[(size_t) (r + 2 * RPG) * row_stride], kp[r + 2 * RPG], kv2);
+            kv3 = sycl::fma(base[(size_t) (r + 3 * RPG) * row_stride], kp[r + 3 * RPG], kv3);
+        }
+        const float kv_col = kv0 + kv1 + kv2 + kv3;
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (int r = 0; r < RPG; ++r) {
+            const float s0 = sycl::fma((float) g, base[(size_t) r * row_stride], kp[r] * delta);
+            const float s1 = sycl::fma((float) g, base[(size_t) (r + RPG) * row_stride], kp[r + RPG] * delta);
+            const float s2 = sycl::fma((float) g, base[(size_t) (r + 2 * RPG) * row_stride], kp[r + 2 * RPG] * delta);
+            const float s3 = sycl::fma((float) g, base[(size_t) (r + 3 * RPG) * row_stride], kp[r + 3 * RPG] * delta);
+            if constexpr (STORE) {
+                base[(size_t) r * row_stride] = s0;
+                base[(size_t) (r + RPG) * row_stride] = s1;
+                base[(size_t) (r + 2 * RPG) * row_stride] = s2;
+                base[(size_t) (r + 3 * RPG) * row_stride] = s3;
+            }
+            o0 = sycl::fma(s0, qp[r], o0);
+            o1 = sycl::fma(s1, qp[r + RPG], o1);
+            o2 = sycl::fma(s2, qp[r + 2 * RPG], o2);
+            o3 = sycl::fma(s3, qp[r + 3 * RPG], o3);
+        }
+        if (!need_out) continue;
+        const float oc = (o0 + o1 + o2 + o3) * sycl::rsqrt((float) S);
+        sqv[col] = oc * oc;
+        sycl::group_barrier(it.get_group());
+        float w[RG];
+        for (int b = 0; b < RG; ++b) {   // the order of the 32-lane xor shuffles (16, 8, 4, 2, 1) of the kernel above
+            const float* v = &sqv[32 * b];
+            float s8[8];
+            for (int i = 0; i < 8; ++i) s8[i] = (v[i] + v[i + 16]) + (v[i + 8] + v[i + 24]);
+            w[b] = ((s8[0] + s8[4]) + (s8[2] + s8[6])) + ((s8[1] + s8[5]) + (s8[3] + s8[7]));
+        }
+        const float ss = w[0] + w[1] + w[2] + w[3];
+        const float scale = sycl::rsqrt(ss / (float) S + eps);
+        const float zz = z[(size_t) t * value_dim + head * S + col];
+        y[(size_t) t * value_dim + head * S + col] =
+            oc * scale * gam * (1.0f / (1.0f + sycl::native::exp(-zz)));
+        if (t + 1 < n) sycl::group_barrier(it.get_group());   // the next token writes sqv again
+    }
+}
+
 bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
                                  const float* beta, const float* z, const float* gamma, float eps,
                                  float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out) {
@@ -2453,6 +2528,16 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         n_tok > kVerifyMaxT) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
+    }
+    static const bool gdn_trace = [] { const char* v = std::getenv("STRATA_GDN_TRACE"); return v && v[0] == '1'; }();
+    if (gdn_trace) {   // each kind of launch once: tokens, first output token, commit or not, q8_1 output or not
+        static std::atomic<uint64_t> seen[4];
+        const unsigned key = (unsigned) (n_tok & 15) | ((unsigned) std::min(std::max(t_out_begin, 0), 3) << 4) |
+                             (n_keep ? 64u : 0u) | (xq ? 128u : 0u);
+        const uint64_t bit = uint64_t(1) << (key & 63);
+        if (!(seen[key >> 6].fetch_or(bit, std::memory_order_relaxed) & bit))
+            std::fprintf(stderr, "strata gdn trace: n_tok=%d t_out_begin=%d n_keep=%s xq=%s\n", n_tok, t_out_begin,
+                         n_keep ? "yes" : "no", xq ? "yes" : "no");
     }
     static const bool b60_decode_pool = [] {
         const char* v = std::getenv("STRATA_PRIVATE_B60_NEXT_POOL");
@@ -2625,6 +2710,82 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     });
         }
         check("gdn_step_commit");
+        return;
+    }
+    // STRATA_GDN_XE_DECODE: gdn_step_norm_xe_kernel on an Intel GPU that is not Battlemage (unset), on any GPU (1), off (0).
+    // It takes the launches without the q8_1 output that either commit the state or have one token.
+    static const bool xe_decode = [stream] {
+        const char* v = std::getenv("STRATA_GDN_XE_DECODE");
+        if (v) return v[0] != '0';
+        const sycl::device d = strata::q_of(stream)->get_device();
+        return d.is_gpu() && d.get_info<sycl::info::device::vendor_id>() == 0x8086 &&
+               strata::intel_gpu_gen(d) != strata::IntelGpuGen::Battlemage;
+    }();
+    static thread_local bool xe_bypass = false;   // set while STRATA_GDN_XE_CHECK runs the kernels below for comparison
+    if (xe_decode && !xe_bypass && !xq && (n_keep != nullptr || n_tok == 1)) {
+        sycl::queue& q = *strata::q_of(stream);
+        const sycl::nd_range<2> range(sycl::range<2>((size_t) h_v, S), sycl::range<2>(1, S));
+        const char* const fn = __func__;   // inside the lambda __func__ is operator()
+        auto launch = [&] {
+            if (n_keep != nullptr)
+                strata::kprof::kp(&q, __FILE__, fn, __LINE__)
+                    ->template parallel_for<dpct_kernel_name<class gdn_step_norm_xe_kernel_7c1e52, dpct_kernel_scalar<true>>>(
+                        range, [=](sycl::nd_item<2> it) {
+                            gdn_step_norm_xe_kernel<true>(it, state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                          h_k, h_v, n_tok, n_keep, t_out_begin);
+                        });
+            else
+                strata::kprof::kp(&q, __FILE__, fn, __LINE__)
+                    ->template parallel_for<dpct_kernel_name<class gdn_step_norm_xe_kernel_7c1e52, dpct_kernel_scalar<false>>>(
+                        range, [=](sycl::nd_item<2> it) {
+                            gdn_step_norm_xe_kernel<false>(it, state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                           h_k, h_v, n_tok, nullptr, t_out_begin);
+                        });
+        };
+        // STRATA_GDN_XE_CHECK=N (with STRATA_VERIFY_EAGER=1): the first N launches run both kernels from the same state
+        // and print the largest difference; the state and outputs that stay are those of the kernels below.
+        static std::atomic<int> xe_check_left{[] {
+            const char* v = std::getenv("STRATA_GDN_XE_CHECK");
+            return v ? std::atoi(v) : 0;
+        }()};
+        if (xe_check_left.load(std::memory_order_relaxed) > 0 && xe_check_left.fetch_sub(1) > 0) {
+            const size_t st_n = (size_t) S * h_v * S, y_n = (size_t) n_tok * S * h_v;
+            std::vector<float> st0(st_n), st_a(st_n), st_b(st_n), y_a(y_n), y_b(y_n);
+            int32_t keep = -1;
+            q.wait();
+            q.memcpy(st0.data(), state, st_n * sizeof(float)).wait();
+            if (n_keep) q.memcpy(&keep, n_keep, sizeof(keep)).wait();
+            launch();
+            q.wait();
+            q.memcpy(st_a.data(), state, st_n * sizeof(float)).wait();
+            q.memcpy(y_a.data(), y, y_n * sizeof(float)).wait();
+            q.memcpy(state, st0.data(), st_n * sizeof(float)).wait();
+            xe_bypass = true;
+            gdn_step_norm_multi(state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, stream,
+                                t_out_begin, xq_out);
+            xe_bypass = false;
+            q.wait();
+            q.memcpy(st_b.data(), state, st_n * sizeof(float)).wait();
+            q.memcpy(y_b.data(), y, y_n * sizeof(float)).wait();
+            double ds = 0, dy = 0, my = 0, moved = 0;
+            size_t ns = 0, ny = 0;
+            for (size_t i = 0; i < st_n; ++i) {
+                ds = std::max(ds, (double) std::fabs(st_a[i] - st_b[i]));
+                moved = std::max(moved, (double) std::fabs(st_b[i] - st0[i]));
+                ns += st_a[i] != st_b[i];
+            }
+            for (size_t i = 0; i < y_n; ++i) {
+                dy = std::max(dy, (double) std::fabs(y_a[i] - y_b[i]));
+                my = std::max(my, (double) std::fabs(y_b[i]));
+                ny += y_a[i] != y_b[i];
+            }
+            std::fprintf(stderr, "strata gdn xe check: n_tok=%d keep=%d t_out_begin=%d: state diff %.3g (%zu of %zu differ, "
+                         "the step moved it by %.3g), output diff %.3g (%zu of %zu differ, largest output %.3g)\n",
+                         n_tok, (int) keep, t_out_begin, ds, ns, st_n, moved, dy, ny, y_n, my);
+            return;
+        }
+        launch();
+        check("gdn_step_norm_multi (xe)");
         return;
     }
     const dpct::dim3 g1((unsigned)h_v), b1(S, RG);

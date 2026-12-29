@@ -536,6 +536,7 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | `STRATA_PF_KQ_GROUP` | On for the kquants (GSQ-RCO-Q3_K_XXS / Q3_K / Q3_K_XL / Q4_K_S) on Battlemage in builds without oneMKL (the Windows package); off in oneMKL builds | Their Q2_K / Q3_K / Q2_0 expert layers on the grouped XMX GEMM instead of one expert at a time (B70: prompt x1.07 to x2.5, the same output). `0` off, `1` on (also in a oneMKL build, not measured there). Only these four builds have such layers; `STRATA_PF_XMX` set decides alone |
 | `STRATA_SYCL_NO_XMX` | Off (XMX on) | Inkling 2 Mini engine: `1` turns the oneMKL XMX matrix path off. On an Alchemist card this makes prompt reading repeatable between runs, at about 60% of the prompt speed ([above](#repeatable-answers-on-an-alchemist-card-inkling-2-mini)). `INK_SYCL_NO_XMX=1` is the older name |
 | `STRATA_GDN_XE` | On for Alchemist | Sub-group GDN recurrence |
+| `STRATA_GDN_XE_DECODE` | On for Intel GPUs other than Battlemage | Decode GDN recurrence with one work-item per state column and one work-group per head (`gdn_step_norm_xe_kernel`), for the launches that commit the state or have one token; `0` off, `1` on for any GPU. The state and the outputs are bitwise those of the default kernel. `STRATA_GDN_XE_CHECK=N` (with `STRATA_VERIFY_EAGER=1`) runs both kernels for the first N launches and prints the largest difference; `STRATA_GDN_TRACE=1` prints each kind of recurrence launch once |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | Automatic on Level Zero Battlemage for the 128-wide, 16-key/48-value-head recurrence at 128 or more tokens | Load two consecutive inputs into subgroup registers and update the FP32 state in token order. Unset enables automatic selection. A value beginning with `1` requests the register kernel on supported inputs. Other explicit values, including `0`, an empty string, `on` and `true`, select the original column kernel. |
 | `STRATA_COPY_ENGINE` | On for Battlemage | Expert copies on the copy engine |
 | `STRATA_INTEL_GEN` | From the device | `battlemage`, `alchemist` or `unknown`: the generation whose kernels and defaults the GPU gets. An Xe3 GPU (Panther Lake: the Arc B390) is classed with Battlemage; `unknown` gives it the generic kernels. |
@@ -546,7 +547,8 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | `STRATA_VERIFY_LEAN` | On | Decode graph without unanswered nodes; `=0` off |
 | `STRATA_FILL_SERIAL=1` | Off | The old serial expert-cache fill (the pipelined fill is the default) |
 | `STRATA_MMVQ_A2=0`, `STRATA_MMVQ_WIDE_32=0` | On | Restore the older matvec kernels |
-| `STRATA_MMVQ_LARGE_GRF` | On for Arc A-series | 256 registers per thread for the 2-8 column wide kernels |
+| `STRATA_MMVQ_LARGE_GRF` | On for Arc A-series and Xe-LPG | 256 registers per thread for the 2-8 column wide kernels |
+| `STRATA_GR_LARGE_GRF` | On for Arc A-series and Xe-LPG | 256 registers per thread for the sliced hyper-connection down kernel and the multi-token up kernel ([Xe-LPG](INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3)) |
 | `STRATA_Q6_PLANAR` | On | Q6_K output head and MTP head as planes (same bytes) |
 | `STRATA_ATTN_RS` | 2 | QSA prompt attention probability layout (bit-exact variants) |
 | `STRATA_IQ3S_WIDE=1` | Off | Wide kernel for dense IQ3_S matrices: neutral on one B70 (decode -0.3%), the author reports gains on two cards |
