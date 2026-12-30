@@ -14,6 +14,9 @@
 #include <immintrin.h>
 #include <intrin.h>
 #endif
+#if defined(__APPLE__) && defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 namespace strata_vit {
 namespace quant {
@@ -55,7 +58,12 @@ inline Caps probe() {
     c.avx = __builtin_cpu_supports("avx");      // libgcc tests the OS ymm state for it
     c.avx2 = __builtin_cpu_supports("avx2");
     c.fma = __builtin_cpu_supports("fma");
+#if defined(__APPLE__)
+    unsigned a = 0, b = 0, cx = 0, d = 0;       // Apple's clang 15 does not know the name "f16c"
+    c.f16c = c.avx && __get_cpuid(1, &a, &b, &cx, &d) && ((cx >> 29) & 1);
+#else
     c.f16c = __builtin_cpu_supports("f16c");
+#endif
     c.avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
     return c;
 }
