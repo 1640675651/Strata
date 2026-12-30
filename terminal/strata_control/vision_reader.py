@@ -12,7 +12,8 @@ A Mac has one program for both: `strata-vision` is built with Metal, `--gpu` rea
 CPU reader is the same file and the fallback needs no second program.  Unified memory changes the 24 GB rule: nothing is taken from a
 separate card, the reader's ~1.1 GB is the mmproj file itself on either side (measured on an M4, footprint 1,050 MB on the CPU, 1,179 MB
 on the GPU), and the CPU reader takes ~50 s for a 260-token picture where the GPU one takes 0.45 s (ggml has no BF16 vector kernel on
-ARM).  So a Mac reads on the GPU unless the person asks for the CPU.
+ARM).  So a Mac reads on the GPU unless the person asks for the CPU.  An Intel Mac's Radeon has its own memory: there the reader
+keeps the weights in the mapped file and takes ~120-180 MB of the card only while it reads a picture (tools/vision/own/vit_metal_vram.h).
 
 An Intel Arc engine folder (engine-sycl/) carries the CPU reader; `strata-vision-sycl` (llama.cpp's SYCL backend, tools/vision with
 STRATA_VISION_SYCL, built by `setup --backend sycl --vision gpu` on a PC that has the oneAPI compiler) is the GPU reader there.

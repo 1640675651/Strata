@@ -204,6 +204,7 @@ kernel void vk_add_bias(device float* y [[buffer(0)]], device const float* bias 
     for (int i = tid; i < a.D; i += nt) y[base + i] += bias[i];
 }
 
+#ifndef VIT_NO_SIMDGROUP_MATRIX      // set for a GPU without them (vit_metal_vram.mm), which has its own products
 // ---- the plain GEMM (any Apple GPU): Y[z][r][o] = sum_k X[z][r][k] * W[z](o, k), float32 accumulation.
 //   X: [rows][in], row stride ldx.   W: WN false: [out][in], row stride ldw (k contiguous); WN true: [in][out], row stride ldw (o contiguous).
 //   Y: [rows][out], row stride ldy.  Batch z (grid z): the bases move by sx, sw, sy elements.
@@ -292,3 +293,4 @@ template [[host_name("vk_gemm_bf16")]] kernel decltype(vk_gemm<ushort, float, fa
 // attention: S = Q K^T (F16 in, F16 out) and context = P V (F16 in, V o-contiguous, float32 out)
 template [[host_name("vk_gemm_s")]] kernel decltype(vk_gemm<half, half, false>) vk_gemm<half, half, false>;
 template [[host_name("vk_gemm_pv")]] kernel decltype(vk_gemm<half, float, true>) vk_gemm<half, float, true>;
+#endif

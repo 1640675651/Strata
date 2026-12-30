@@ -231,7 +231,9 @@ In practice, the text can take another turn where two words are almost equally l
   this model were not tried. `.strata` files, Hadamard-folded files and Loop adapters are
   refused on a GPU with its own memory. The general kernel test fails here for IQ4_NL, IQ4_XS, IQ3 and NVFP4 weights. Of these the files
   above use only IQ4_XS, for experts, and those kernels were compared with plain floating-point results separately.
-- **Not tested:** images, draft models (MTP, DFlash2) and several requests at once.
+- **Images** work through the server with Qwen4-35B-A3B and its mmproj file. `strata-vision` built with `-DSTRATA_VISION_METAL=ON` reads them on
+  the Radeon (`"gpu": true` in the config's `vision` section) in 0.6-3 s a picture, with 120-180 MB of VRAM only while it reads.
+- **Not tested:** draft models (MTP, DFlash2) and several requests at once.
 - **Heat.** After a minute or more of steady load macOS lowers the CPU's clock (to about 40% in our long runs). Reading and
   writing get slower until the Mac has cooled down.
 - **VRAM is used almost completely.** Other programs that need the Radeon make it slower.

@@ -11,6 +11,7 @@
 
 #include "vit_f16.h"
 #include "vit_gpu.h"
+#include "vit_metal_vram.h"
 #include "vit_metal_src.h"     // generated at build time: kVitMetalSrc, kVitMetalMppSrc
 
 #include <algorithm>
@@ -93,6 +94,7 @@ float host_f16_to_f32(uint16_t u) {
 }  // namespace
 
 struct VitGpuImpl {
+    std::unique_ptr<VitVram> vram;      // a GPU with its own memory: the tower is there
     VitGeometry g;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
@@ -363,12 +365,12 @@ struct VitGpuImpl {
 
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
-size_t VitGpu::device_bytes() const { return impl_->bytes; }
+size_t VitGpu::device_bytes() const { return impl_->vram ? impl_->vram->device_bytes() : impl_->bytes; }
 
 bool VitGpu::available(std::string& why) {
     @autoreleasepool {
-        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
-        if (!d) { why = "no Metal GPU"; return false; }
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();      // (nil in a program without CoreGraphics on a Mac with two GPUs)
+        if (!d && !VitVram::wanted()) { why = "no Metal GPU"; return false; }
         return true;
     }
 }
@@ -381,6 +383,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         (void) device;      // one GPU on a Mac
         std::string why;
         if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+        if (VitVram::wanted()) {
+            m.vram.reset(new VitVram());
+            return m.vram->load(gg, g, err);
+        }
         m.g = g;
         footprint_note("start of the load");
         m.dev = MTLCreateSystemDefaultDevice();
@@ -390,8 +396,11 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         // the kernels: safe maths (no fast-math), compiled from the embedded source
         {
             MTLCompileOptions* o = [MTLCompileOptions new];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe;
-            else {
+            else
+#endif
+            {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 o.fastMathEnabled = NO;     // macOS before 15: the only switch there (fast maths is the default)
@@ -415,12 +424,16 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         std::string mpp_why;
         const bool no_mpp = std::getenv("STRATA_VIT_NO_MPP") != nullptr;
         bool metal4 = false;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000      // (an older SDK does not know them)
         if (@available(macOS 26.0, *)) metal4 = [m.dev supportsFamily:MTLGPUFamilyMetal4];
+#endif
         if (no_mpp) mpp_why = "STRATA_VIT_NO_MPP";
         else if (!metal4) mpp_why = "no Metal 4 on this GPU or macOS";
         else {
             MTLCompileOptions* o = [MTLCompileOptions new];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe;
+#endif
             NSError* e = nil;
             m.lib_mpp = [m.dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalMppSrc] options:o error:&e];
             if (!m.lib_mpp) mpp_why = std::string("the tensor-op kernels do not compile (") + (e ? std::string([[e localizedDescription] UTF8String]).substr(0, 160) : "unknown") + ")";
@@ -493,6 +506,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     @autoreleasepool {
         VitGpuImpl& m = *impl_;
+        if (m.vram) return m.vram->encode(img, rows, nx, ny, err);
         const VitGeometry& g = m.g;
         if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
         if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
