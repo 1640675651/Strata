@@ -100,7 +100,7 @@ These use upstream's own switches. They are listed because they changed our spee
 | Prompt groups of 2,048 instead of 1,024 tokens | A770 | reading 263 → 407, same output |
 | `STRATA_RDNA23=1` with `--prefill auto` (before: `--prefill 4096`): part of the prompt's experts on the CPU ([AMD_HIP.md](AMD_HIP.md)) | RX 6700 XT | reading 310 → 575 to 593 (4K), 440 → 740 (16K); probably a little less accurate (loss +0.061 ± 0.042 on 248 predictions), so we keep it off for coding work |
 | `--adapt-every 0`: no background swaps of experts, together with the row above | RX 6700 XT | writing 22 → 42 (one run), reading somewhat slower |
-| `STRATA_PREFILL_ROUTED_STREAM=1`: uploads only the experts that the prompt's tokens need ([DETAILS.md](DETAILS.md)) | RX 6700 XT | reading 477 → 594 (4K), 508 → 724 (16K), one run each, with all missing experts in page-locked RAM; we did not compare the output |
+| `STRATA_PREFILL_ROUTED_STREAM=1`: uploads only the experts that the prompt's tokens need ([DETAILS.md](DETAILS.md)) | RX 6700 XT | reading 263 → 392 (2,048 tokens, 6 runs each); 477 → 594 (4K) and 508 → 724 (16K), one run each, with all missing experts in page-locked RAM; we did not compare the output |
 
 ## Adding a row
 
