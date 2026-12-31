@@ -54,8 +54,11 @@ A770 16 GB and Core i9-12900K, Windows 11, 2,048-token prompts.
 | Report on the intermittent matrix errors | documentation | | `8f7da09` | [A770_DPAS_CORRUPTION.md](A770_DPAS_CORRUPTION.md) |
 | The next experts are uploaded while the GPU computes the current ones | reading 405 → 470 | no: `STRATA_PF_XMX_PREFETCH=24` and three more settings | `64a83a7` | [INTEL_ARC_WINDOWS_PREFILL.md](INTEL_ARC_WINDOWS_PREFILL.md) |
 | Experts that are not in VRAM and have few tokens are computed on the CPU | reading 407 → 566 with a limit of 64 tokens; average loss +0.022 on three texts | no: `STRATA_PREFILL_CPU_SHARE=1`; not together with the row above | `64a83a7` | [INTEL_ARC_WINDOWS_PREFILL.md](INTEL_ARC_WINDOWS_PREFILL.md) |
+| Submit each ready batch of experts before waiting for weights needed by a later batch | oneDNN test build, 19 prompts: reading 1,193 → 1,222 (INT8) and 1,146 → 1,193 (FP16) | yes, for routed grouped XMX on Windows with q4_lite. `STRATA_PF_XMX_PACE=0` turns it off | `2af86feea` | [Upload pacing](INTEL_ARC_WINDOWS_PREFILL.md#pace-uploads-for-later-batches) |
 
-Both gains come from the test builds before the commit. The committed version was only checked for correct integration, not timed.
+The prefetch and CPU split gains came from test builds before the changes were committed. The pacing figures above come from the experimental
+oneDNN build with 24 slots. The fork still uses its original matrix kernels and leaves the 24-slot mode off by default.
+Across 24 repeated requests on one prompt, all 192 score vectors agreed across the original build and both pacing settings on the A770.
 The faster writing kernel [below](#intel-laptop-graphics) is on by default here too.
 
 ### Tested, not committed
