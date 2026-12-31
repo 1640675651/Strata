@@ -65184,6 +65184,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_XMX_PACE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 428,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_PREFILL.md:15",
+    "docs/OUR_CHANGES.md:57"
+   ],
+   "first_commit": "2af86feea8",
+   "first_date": "2026-12-30",
+   "since": null,
+   "last_commit": "2af86feea8",
+   "last_date": "2026-12-30",
+   "status": "rollback",
+   "owner": "sycl/prefill",
+   "note": "On Windows Arc A-series, submit a ready batch of routed experts before waiting for later uploads. Set to 0 to restore the previous upload order.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_XMX_ROWS",
    "backends": [
     "sycl"
