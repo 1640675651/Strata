@@ -84,7 +84,7 @@ Arrow Lake-HX graphics (Xe-LPG, 64 EUs) with a Core Ultra 9 275HX, Windows 11, U
 | Change | Measured gain | Default | Commit |
 | --- | --- | --- | --- |
 | Faster kernel for the recurrent layers while writing, same results bit for bit | writing 3.2 to 3.3 → 4.6 to 5.0; on the A770 11.3 → 12.9 | yes, on Intel GPUs other than Battlemage; `STRATA_GDN_XE_DECODE=0` turns it off | `feadccd` |
-| 256 registers per thread for the hyper-connection and wide writing kernels | writing 4.6 to 5.0 → 6.9 to 7.7 | yes; `STRATA_GR_LARGE_GRF=0` and `STRATA_MMVQ_LARGE_GRF=0` turn it off | `1f4021f`, `32bd144` |
+| 256 registers per thread for the hyper-connection and wide writing kernels | writing 4.6 to 5.0 → 6.9 to 7.7; short prompts are read at about 16 instead of 10 | yes; `STRATA_GR_LARGE_GRF=0` and `STRATA_MMVQ_LARGE_GRF=0` turn it off | `1f4021f`, `32bd144` |
 
 ## AMD on Windows
 
@@ -98,8 +98,9 @@ These use upstream's own switches. They are listed because they changed our spee
 | --- | --- | --- |
 | Experts that are not in VRAM computed on the CPU while writing (performance cores only, prompt groups of 1,024 tokens) | A770 | writing 9.6 → 22.0 |
 | Prompt groups of 2,048 instead of 1,024 tokens | A770 | reading 263 → 407, same output |
-| `STRATA_RDNA23=1`: part of the prompt's experts on the CPU ([AMD_HIP.md](AMD_HIP.md)) | RX 6700 XT | reading 310 → 575 to 593 (4K), 440 → 740 (16K); probably a little less accurate (loss +0.061 ± 0.042 on 248 predictions) |
+| `STRATA_RDNA23=1` with `--prefill auto` (before: `--prefill 4096`): part of the prompt's experts on the CPU ([AMD_HIP.md](AMD_HIP.md)) | RX 6700 XT | reading 310 → 575 to 593 (4K), 440 → 740 (16K); probably a little less accurate (loss +0.061 ± 0.042 on 248 predictions), so we keep it off for coding work |
 | `--adapt-every 0`: no background swaps of experts, together with the row above | RX 6700 XT | writing 22 → 42 (one run), reading somewhat slower |
+| `STRATA_PREFILL_ROUTED_STREAM=1`: uploads only the experts that the prompt's tokens need ([DETAILS.md](DETAILS.md)) | RX 6700 XT | reading 477 → 594 (4K), 508 → 724 (16K), one run each, with all missing experts in page-locked RAM; we did not compare the output |
 
 ## Adding a row
 
