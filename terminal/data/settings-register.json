@@ -49376,6 +49376,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AHEAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3697,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3697,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:261"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: the next token's commands are prepared while the GPU ends this one. 0: not.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ALLOC_LOG",
    "backends": [
     "metal"
@@ -49774,6 +49815,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_CONC",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 2159,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 2159,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:261"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/mtl_rt",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: steps without a barrier may run beside each other on the GPU. 0: one after another.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CONTIG",
    "backends": [
     "metal"
@@ -49805,6 +49887,41 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:265)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CPU_THREADS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1801,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:250"
+   ],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Threads for the experts on the CPU, 1 to 64. Default: the physical cores.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49959,6 +50076,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DP4A",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 937,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:257"
+   ],
+   "first_commit": "5e122da29e",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "5e122da29e",
+   "last_date": "2026-12-27",
+   "status": "rollback",
+   "owner": "metal/mtl_rt",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). 8-bit dot products in the prompt's matrix kernels. On by default on a Radeon Pro 5500M / 5300M only; 0: off; 1: also on another GPU, which hangs if it lacks the instruction.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DRAFT_VOCAB",
    "backends": [
     "metal"
@@ -50049,6 +50201,166 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_EXPERT_CACHE_MB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3838,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:248"
+   ],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). GPU memory for the busiest experts, in MB; 0: none. Default: what is free, less a reserve.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_EXPERT_CHECK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 941,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 210,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 773,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1184,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "6a797ce365",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Compares the GPU's experts with the CPU's and with plain floats; for prompts together with STRATA_METAL_PROMPT_OPPROF. Slow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_EXPERT_FADE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3877,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). What one token leaves of the experts' use counts, 0 to 1. Default 0.98.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_EXPERT_LEND",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 236,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 236,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:249"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: the prompt's work space holds more experts while writing. 0: not.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_EXPERT_PROFILE",
    "backends": [
     "metal"
@@ -50084,6 +50396,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_EXPERT_SWAPS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3876,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Most experts exchanged in GPU memory a token. Default 8; 0: the set stays fixed.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50959,6 +51304,80 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_GATHER",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 216,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 216,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e1aa536e21",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1aa536e21",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default when the K/V is in RAM: the chosen K/V blocks are copied to GPU memory before a prompt's attention. 0: the attention reads RAM.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_RAM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1513,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:256"
+   ],
+   "first_commit": "e1aa536e21",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1aa536e21",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). K/V in RAM: 0 no, 1 the codes, 2 their scales too. Default: 1 when the codes would take over 1/8 of the GPU's memory.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LAZY_FOLD",
    "backends": [
     "metal"
@@ -51103,6 +51522,83 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 2124,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 2124,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:239",
+    "docs/INTEL_MAC_AMD.md:260"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/mtl_rt",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: the GPU watches a flag in RAM for the CPU's result instead of stopping at an event. 0: waits at the event, about 3 ms a token slower, but no stall of the CPU can end the program.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MARK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1821,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:260"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: a checksum and flag show that the GPU's hand-over to the CPU is whole before its event. 0: waits for the event.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51635,6 +52131,115 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_OUT_RAM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1468,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1468,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:259"
+   ],
+   "first_commit": "159dd40932",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Which results of large matrix steps go to RAM, a sum of 1 (recurrent inputs), 2 (logits), 4 (block output), 8 (attention inputs). Default 15; 0: all in GPU memory.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PACKED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1658,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:258"
+   ],
+   "first_commit": "ca7d4f9567",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "159dd40932",
+   "last_date": "2026-12-28",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: weights are repacked for the GPU's memory. 0: kept as in the file.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PACKED_CHECK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1869,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ca7d4f9567",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "ca7d4f9567",
+   "last_date": "2026-12-27",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Checks the repacked weights against the file's at the start and prints the wrong blocks.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PARTIAL",
    "backends": [
     "metal"
@@ -52083,6 +52688,86 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_ATTN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1039,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1039,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:255"
+   ],
+   "first_commit": "ddd5ebf35b",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "ddd5ebf35b",
+   "last_date": "2026-12-27",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: a faster attention kernel for prompts. 0: the one used for writing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_CAL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 58,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 58,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "bf3bcb7833",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "bf3bcb7833",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Gives each turn of a prompt its own share of GPU experts, to measure the machine's speeds.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_CHUNK",
    "backends": [
     "metal"
@@ -52131,6 +52816,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_COSTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 174,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OUR_CHANGES.md:38",
+    "docs/INTEL_MAC_AMD.md:254"
+   ],
+   "first_commit": "bf3bcb7833",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "bf3bcb7833",
+   "last_date": "2026-12-28",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Splits a prompt's experts between CPU and GPU by this machine's speeds instead of fixed limits. auto: measured at the first start and kept; a file name: read from it; 0 or unset: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_EXPERTS",
    "backends": [
     "metal"
@@ -52162,6 +52883,45 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:263)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_FILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1204,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1204,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Keeps the GPU's clock up during the CPU's turns of a prompt. Default 1; 0: off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52376,6 +53136,119 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_MODE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 182,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 559,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "bf3bcb7833",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "bf3bcb7833",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Variant and weight of the rule behind STRATA_METAL_PROMPT_COSTS, as \"mode,weight\". For experiments.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_OPPROF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 903,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "29b05d2f29",
+   "last_date": "2026-12-27",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). Times every step of a prompt on the GPU and prints a table. Slow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_PAIR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 7126,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 7126,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:252"
+   ],
+   "first_commit": "2a35268341",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "2a35268341",
+   "last_date": "2026-12-27",
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: two groups of prompt tokens alternate between GPU and CPU. 0: one group at a time.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_QSA",
    "backends": [
     "metal"
@@ -52405,6 +53278,45 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_TURNS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 57,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/prompt_big.inc",
+     "line": 1225,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "bf3bcb7833",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "bf3bcb7833",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). File name: writes each prompt turn's work and times to it.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52553,6 +53465,39 @@
    "note": "Retired in 0.2.13 (cleanup 4.5, batch A): code removed, the setting is no longer read. Evidence: [checked] Fused router_route dispatch: no faster (T2 GPU 13.035 vs 13.027 ms) and 0.3-0.5% slower end to end on the M5 Max (metal/src/engine/window.cpp:462-465 comment); docs/MAC.md:262 lists it as 'measured no faster' and wrong on an M1 Max (stale routing logits). Not set by launch code.",
    "retire_after": "",
    "retired_in": "0.2.13"
+  },
+  {
+   "name": "STRATA_METAL_ROUTE_TRACE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 976,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). File name: writes the experts each layer picked to it.",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_METAL_SAMPLE_STATS",
@@ -52722,6 +53667,45 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SHARED_ALLOC",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 1048,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 1048,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "research",
+   "owner": "metal/mtl_rt",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). 1: GPU buffers in RAM, slow; for tests that read a buffer directly.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53352,6 +54336,45 @@
    "status": "rollback",
    "owner": "metal/kernels",
    "note": "Default ON on Apple Silicon (0 disables): enables lossless Q8 bitplane vhead kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_WIDE_LOADS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 634,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 634,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c5c34f5942",
+   "first_date": "2026-12-27",
+   "since": null,
+   "last_commit": "c5c34f5942",
+   "last_date": "2026-12-27",
+   "status": "rollback",
+   "owner": "metal/mtl_rt",
+   "note": "Macs whose GPU has its own memory (tested on a Radeon Pro 5500M). On by default: the kernels are compiled with wide loads. 0: without.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (800)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -456,6 +456,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_PROMPT_COSTS` | on / off | Mac | [OUR_CHANGES.md](OUR_CHANGES.md), [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_SEG_FILL` | text | Mac | - |
 | `STRATA_METAL_STREAM` | on / off | Mac | [MAC.md](MAC.md) |
@@ -816,7 +817,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (312)
+## Switches that go back to earlier behaviour (323)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -982,18 +983,29 @@ version made it the default.
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_LOOP_VHEAD_ORDER` | on / off | NVIDIA and AMD | - | [LOOPED_ADAPTER.md](LOOPED_ADAPTER.md) |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
+| `STRATA_METAL_AHEAD` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_ARENA_FROM_AVAIL` | number | Mac | v0.2.28 | - |
+| `STRATA_METAL_CONC` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_DF2_CHAIN` | on / off | Mac | - | - |
 | `STRATA_METAL_DF2_OVERLAP` | number | Mac | - | - |
+| `STRATA_METAL_DP4A` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
+| `STRATA_METAL_EXPERT_LEND` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_FQ8` | on / off | Mac | - | - |
+| `STRATA_METAL_KV_GATHER` | on / off | Mac | - | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
+| `STRATA_METAL_LOOK` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
+| `STRATA_METAL_MARK` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_MMA_DENSE` | on / off | Mac | - | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
+| `STRATA_METAL_PACKED` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
+| `STRATA_METAL_PROMPT_ATTN` | on / off | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
+| `STRATA_METAL_PROMPT_PAIR` | number | Mac | - | [INTEL_MAC_AMD.md](INTEL_MAC_AMD.md) |
 | `STRATA_METAL_QSA_SCORE_T` | on / off | Mac | - | - |
 | `STRATA_METAL_SUFFIX` | on / off | Mac | - | - |
 | `STRATA_METAL_TOPK_SPLIT` | on / off | Mac | - | - |
 | `STRATA_METAL_VHEAD` | on / off | Mac | - | - |
+| `STRATA_METAL_WIDE_LOADS` | on / off | Mac | - | - |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
 | `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
