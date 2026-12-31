@@ -60,21 +60,21 @@ The faster writing kernel [below](#intel-laptop-graphics) is on by default here 
 
 ### Tested, not committed
 
-These changes exist as patches to a test build that uses Intel's oneDNN library for the prompt's matrices. They build on each other in this order.
-None is in the fork or in the installed engine. The reports are kept outside this repository.
+These changes exist as patches to a test build that uses Intel's oneDNN library for the prompt's matrices. These are separate comparisons. The last two
+rows compare alternatives. None is in the fork or in the installed engine. The reports are kept outside this repository.
 
 | Change | Reading, before → after | Output |
 | --- | --- | --- |
 | oneDNN instead of the faulty kernels, for the experts and the dense matrices | 280 → 234 (slower, but no wrong results in our tests) | 342 of 352 top tokens the same |
 | Uploads in rows of 512 bytes, which disturb running kernels less | 229 → 268 | identical |
-| Weights of up to 16 experts unpacked in one launch | 262 → 300 | identical |
+| Unpacking and activation for up to 16 experts in one launch each | 262 → 300 | identical |
 | Each upload thread reads the model through its own file handle | 304 → 513 | identical |
 | First uploads start during attention, chosen by the expert ranking | 492 → 553 | identical |
-| Small jobs of missing experts on the CPU, up to 56 tokens each | 591 → 789 | changes about as much as another cache size does |
-| 5,729 instead of 2,816 experts in VRAM, small jobs of cached experts on the CPU | 789 → 834; writing 12.6 → 19.4 | 37 of 1,216 top tokens differ |
+| Small jobs of missing experts on the CPU, up to 56 tokens each, next to the uploads; the CPU reads the weights from the mapped model file | 591 → 789 | changes about as much as another cache size does |
+| 5,729 instead of 2,816 experts in VRAM, CPU limits of 16 tokens for cached experts and 80 for missing ones | 789 → 834; writing 12.6 → 19.4 | 37 of 1,216 top tokens differ |
 | Four unpacked values written at a time | 845 → 865 | identical |
 | Up to 16 experts per matrix launch, with a new CPU split (cached experts all on the GPU, missing ones up to 40 tokens on the CPU) | 887 → 1,163; on 19 other texts 923 → 1,200 | 35 of 1,216 top tokens differ, no clear change in loss |
-| Optional: 8-bit instead of 16-bit expert inputs, same split | 1,163 → 1,206; on 19 other texts 1,200 → 1,233 | loss +0.009 ± 0.010 against the row above |
+| Alternative to the row above: 8-bit instead of 16-bit expert inputs, with its own kernels for uneven groups of up to 16 experts; oneDNN only for the dense matrices; same CPU split | 1,163 → 1,206; on 19 other texts 1,200 → 1,233 | loss +0.009 ± 0.010 against the row above |
 
 ## Intel laptop graphics
 
@@ -96,7 +96,7 @@ These use upstream's own switches. They are listed because they changed our spee
 
 | Setting | Hardware | Measured gain |
 | --- | --- | --- |
-| Experts that are not in VRAM computed on the CPU while writing | A770 | writing 9.6 → 22.0 |
+| Experts that are not in VRAM computed on the CPU while writing (performance cores only, prompt groups of 1,024 tokens) | A770 | writing 9.6 → 22.0 |
 | Prompt groups of 2,048 instead of 1,024 tokens | A770 | reading 263 → 407, same output |
 | `STRATA_RDNA23=1`: part of the prompt's experts on the CPU ([AMD_HIP.md](AMD_HIP.md)) | RX 6700 XT | reading 310 → 575 to 593 (4K), 440 → 740 (16K); probably a little less accurate (loss +0.061 ± 0.042 on 248 predictions) |
 | `--adapt-every 0`: no background swaps of experts, together with the row above | RX 6700 XT | writing 22 → 42 (one run), reading somewhat slower |
