@@ -32,6 +32,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
 
 ## Developers and contributors
 
+- [What this fork changes in Strata](OUR_CHANGES.md)
 - [Build or run from a source checkout](SOURCE_INSTALL.md)
 - [Docker](DOCKER.md)
 - [Contribution rules](../.github/CONTRIBUTING.md)
