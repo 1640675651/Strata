@@ -421,6 +421,18 @@ inline int i8_mode(void* cs) {
     if (e != nullptr) return strata::prefill::i8::choose_mode(e, false, false);
     return strata::prefill::i8::choose_mode(nullptr, strata::prefill::i8::battlemage(cs), strata::prefill::i8::available(cs));
 }
+// Pace the existing routed uploads without enabling a different copy engine.
+inline bool xmx_pacing_enabled() {
+#if defined(_WIN32)
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_PF_XMX_PACE");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 // Keep the original staging budget. Only the 24-slot prefetch was tested.
 inline bool xmx_prefetch_requested() {
     static const bool enabled = [] {
@@ -6657,6 +6669,15 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             });
                         }
                         const bool prefetch_group = (bmg_prefetch && fp16_group) || xmx_prefetch;
+                        const bool pace_xmx = xmx_pacing_enabled() && xmx2_only && T >= 128 && N == 2048 && kFF == 512 &&
+                            !stream_all && !m.pp && !m.borrowed && m.host_res && m.cache && m.src &&
+                            strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Alchemist;
+                        if (pace_xmx) {
+                            static std::once_flag logged;
+                            std::call_once(logged, [] {
+                                std::fprintf(stderr, "strata: pacing routed XMX uploads (STRATA_PF_XMX_PACE=0 turns it off)\n");
+                            });
+                        }
                         // Rows within each expert are in original token order. Its
                         // K reduction depends on the number routed in a reference
                         // panel, not on the expert's total across the physical chunk.
@@ -7247,12 +7268,22 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             std::vector<int64_t> owner(prefetch_group ? stage_slots() : 0, -1);
                             for (size_t j = 0; j < order.size(); ++j) {
                                 while (staged < order.size() && (prefetch_group || staged <= j + lookahead)) {
+                                    // Never block an open group on a later group's host buffer or slot.
+                                    // Ordinary lookahead is shorter than a group. Only 24-slot prefetch
+                                    // can reach the next group at a boundary, and its sources are pinned.
+                                    const bool future_group = pace_xmx && staged >= j - xg_n + strata::kernels::kXmxGroupMax;
+                                    if (future_group && xg_n != 0) break;
                                     if (prefetch_group) {
                                         const int expert = order[staged];
                                         if (!m.host_res || !m.cache || m.host_res[size_t(l) * m.g->n_expert + expert] < 0) {
                                             // The open group still owns these slots. Previous groups have
                                             // already submitted their release events.
                                             if (owner[stage_next] >= int64_t(j) - xg_n) break;
+                                            // Only a submitted group has a valid release event. Required
+                                            // uploads still use the normal dependency in stage_one().
+                                            if (future_group && m.stage_live[stage_next] &&
+                                                m.used[m.used_of[stage_next]]->get_info<sycl::info::event::command_execution_status>() !=
+                                                    sycl::info::event_command_status::complete) break;
                                             owner[stage_next] = int64_t(staged);
                                         }
                                     }

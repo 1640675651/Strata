@@ -1,8 +1,18 @@
-# Optional expert placement on Windows Arc A-series
+# Expert scheduling on Windows Arc A-series
 
-Both options below are experimental and off by default. They change how the engine schedules a prompt. They leave the matrix implementations and generation kernels unchanged. See [the intermittent A770 matrix errors](A770_DPAS_CORRUPTION.md) before using either option. A successful prompt, a finite output or an unchanged first token alone cannot verify the result.
+These settings change how the engine schedules a prompt. They leave the matrix implementations and generation kernels unchanged. See [the intermittent A770 matrix errors](A770_DPAS_CORRUPTION.md) before using this build. A successful prompt, a finite output or an unchanged first token alone cannot verify the result.
 
-These settings target a single Arc A-series GPU and the native GGUF q4_lite route with a fixed expert cache and pinned host weights. Start a new process for each comparison. Keep the prompt, ranking, context limit and cache size fixed. The example settings came from an A770 16 GB on PCIe 4.0 ×4 with eight performance cores and a 2,048-token prompt chunk. Other systems may need different settings.
+These settings target a single Arc A-series GPU and the native GGUF q4_lite route with a fixed expert cache. Start a new process for each comparison. Keep the prompt, ranking, context limit and cache size fixed. The example settings came from an A770 16 GB on PCIe 4.0 ×4 with eight performance cores and a 2,048-token prompt chunk. Other systems may need different settings.
+
+## Pace uploads for later batches
+
+Pacing is on by default on Windows for routed, grouped XMX prefill on Arc A-series. It applies to chunks of at least 128 rows with 2,048 input and 512 hidden values per expert, a GPU expert cache and separate working buffers. It leaves expert order, CPU placement and the number of staging slots unchanged.
+
+The GPU runs up to 16 experts in a batch. Normally the CPU looks seven experts ahead. With pacing, it submits the current batch before starting uploads for the next batch. That way, waiting for a later expert's weights in RAM cannot delay a batch that is ready to run.
+
+The optional 24-slot mode below looks farther ahead. At the start of a batch it can also queue uploads for later batches if the next slot is free. It stops at the first busy slot and retries at the next batch boundary. Both modes still wait for every upload the current batch needs. A late copy can still hold up the batch that uses it.
+
+Look for `pacing routed XMX uploads` in the log. To restore the old scheduling for comparison, set `$env:STRATA_PF_XMX_PACE = "0"` before starting the engine. Remove that variable to return to the default. The two options below are experimental and remain off by default.
 
 ## Split small groups onto the CPU
 
