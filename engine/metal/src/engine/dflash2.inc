@@ -1169,6 +1169,7 @@ double Window::df2_last_build_ms() const { return df2_ ? df2_->last_build_ms : 0
 
 // ---- entry points for the shared host code (verify.cpp, prefill.cpp) and the drafter shim below
 bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err, bool block_input = false) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no DFlash2 drafter"; return false; }
     Window* x = (Window*) w;
     if (!x->taps_enable(layers, err, block_input)) return false;
     *tap_dev = x->tap_dec_ptr();

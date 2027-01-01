@@ -19,14 +19,14 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 
+#include <mach/mach.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#if defined(STRATA_DS4_RUNTIME)
 #include <cstdlib>
-#endif
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -47,12 +47,20 @@ namespace {
 
 constexpr int kFlushEvery = 4096;   // dispatches per command buffer before an automatic commit
 
+// STRATA_CPU_ONLY=1 (src/engine/cpu_window.hpp): no Metal device is opened.  An allocation is ordinary memory and its "device pointer" the CPU
+// address; copies and fills are done at once, so streams and events have nothing to wait for; a kernel dispatch is an error.
+bool cpu_only() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_CPU_ONLY"); return e != nullptr && std::atoi(e) > 0; }();
+    return on;
+}
+
 struct Alloc {
     MTL::Buffer* buf = nullptr;
     uint64_t gpu = 0;
     uint8_t* cpu = nullptr;
     size_t bytes = 0;
     bool host = false;   // from host_alloc (the host code holds the CPU address)
+    bool mapped = false; // host_register: the caller's memory (cpu_only)
     bool purged = false; // purge_device_allocations: its memory given back (any later copy is an error)
 };
 
@@ -115,6 +123,7 @@ struct Runtime {
 Runtime& rt() {
     static Runtime* r = [] {
         auto* x = new Runtime;
+        if (cpu_only()) return x;
         x->dev = MTL::CreateSystemDefaultDevice();
 #if defined(__x86_64__)   // an Intel Mac: the discrete GPU, as mtl_rt.mm's Context picks it
         if (NS::Array* a = MTL::CopyAllDevices())
@@ -150,6 +159,7 @@ StreamImpl* make_stream() {
 #if defined(STRATA_DS4_RUNTIME)
     { std::lock_guard<std::mutex> lk(g_all_streams_mu); g_all_streams.push_back(s); }
 #endif
+    if (cpu_only()) return s;
     s->q = rt().dev->newCommandQueue();
     if (rt().rs) s->q->addResidencySet(rt().rs);
     s->tl = rt().dev->newSharedEvent();
@@ -262,6 +272,7 @@ static bool ctx_queue_ops() {   // DS4_STREAM_COPIES=1: the old way (a copy on a
 
 #endif
 Error wait_value(MTL::SharedEvent* ev, uint64_t v) {
+    if (ev == nullptr) return kSuccess;   // (cpu_only)
     while (ev->signaledValue() < v) std::this_thread::yield();
     ++rt().stats.host_syncs;
     return kSuccess;
@@ -289,6 +300,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     const Alloc* as = find(src, &os);
     check_purged(ad, "copy");
     check_purged(as, "copy");
+    if (cpu_only()) { std::memmove(ad ? ad->cpu + od : (uint8_t*) dst, as ? as->cpu + os : (const uint8_t*) src, n); return kSuccess; }
     if (ad && as) {   // buffer to buffer: a blit, in stream order
         end_encoder(s);
 #if defined(STRATA_DS4_RUNTIME)
@@ -323,6 +335,7 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
     check_purged(a, "fill");
+    if (cpu_only()) { std::memset(a->cpu + off, value, n); return kSuccess; }
     end_encoder(s);
 #if defined(STRATA_DS4_RUNTIME)
     ScopedPool pool;
@@ -338,6 +351,7 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
 #if defined(STRATA_DS4_RUNTIME)
     std::lock_guard<std::recursive_mutex> lk(g_stream_mu);
 #endif
+    if (cpu_only()) return fail(kErrorUnsupported);
     MTL::ComputeCommandEncoder* e = encoder(s);
     e->setComputePipelineState(o.pipe);
     if (o.big_args.empty()) e->setBytes(o.args, o.arg_bytes, 0);
@@ -356,7 +370,7 @@ Error record_event(EventImpl* e, StreamImpl* s) {
     return kSuccess;
 }
 Error wait_event(StreamImpl* s, EventImpl* e) {
-    if (!e || e->value == 0) return kSuccess;
+    if (!e || e->value == 0 || cpu_only()) return kSuccess;
     end_encoder(s);
     open_cb(s)->encodeWait(e->ev, e->value);
     return kSuccess;
@@ -389,9 +403,17 @@ Error new_alloc(void** p, size_t bytes, bool host) {
 #else
     const size_t n = bytes ? bytes : 1;
 #endif
-    MTL::Buffer* b = r.dev->newBuffer(n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
-    if (!b) return fail(kErrorMemoryAllocation);
-    Alloc a{b, b->gpuAddress(), (uint8_t*) b->contents(), n, host};
+    Alloc a;
+    MTL::Buffer* b = nullptr;
+    if (cpu_only()) {
+        void* m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);   // (zeros, as a new MTLBuffer)
+        if (m == MAP_FAILED) return fail(kErrorMemoryAllocation);
+        a = Alloc{nullptr, (uint64_t) (uintptr_t) m, (uint8_t*) m, n, host};
+    } else {
+        b = r.dev->newBuffer(n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+        if (!b) return fail(kErrorMemoryAllocation);
+        a = Alloc{b, b->gpuAddress(), (uint8_t*) b->contents(), n, host};
+    }
     alloc_log(host ? "host alloc" : "device alloc", n);
     {
         std::lock_guard<std::mutex> lk(r.mu);
@@ -417,11 +439,12 @@ Error free_alloc(void* p) {
     std::lock_guard<std::mutex> lk(r.mu);
     MTL::Buffer* b = a->buf;
     const uint64_t g = a->gpu;
+    if (cpu_only() && !a->mapped) munmap(a->cpu, a->bytes);
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
     if (r.rs) r.rs->removeAllocation(b);
     if (r.rs) r.rs->commit();
-    b->release();
+    if (b) b->release();
     return kSuccess;
 }
 
@@ -462,7 +485,8 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     for (auto& [gpu, a] : r.by_gpu) {
         if (a.host || a.purged || a.bytes < min_bytes) continue;
         if (r.rs) r.rs->removeAllocation(a.buf);
-        a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+        if (a.buf) a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+        else mmap(a.cpu, a.bytes, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);   // the pages given back, the addresses kept
         a.purged = true;
         n += a.bytes;
     }
@@ -486,7 +510,7 @@ const char* error_string(Error e) {
 
 Error get_device(int* dev) { *dev = 0; return kSuccess; }
 Error set_device(int dev) { return dev == 0 ? kSuccess : fail(kErrorInvalidValue); }
-Error device_count(int* n) { *n = rt().dev ? 1 : 0; return kSuccess; }
+Error device_count(int* n) { *n = rt().dev || cpu_only() ? 1 : 0; return kSuccess; }
 Error device_synchronize() {
 #if defined(STRATA_DS4_RUNTIME)
     ds4_metal_flush();
@@ -499,6 +523,18 @@ Error device_synchronize() {
 }
 Error mem_get_info(size_t* free_b, size_t* total_b) {
     // the GPU's budget is the working set the OS grants this process; what is free is that minus what is allocated
+    if (cpu_only()) {   // the computer's memory: all of it, and what is free or can be given back at once
+        uint64_t all = 0;
+        size_t len = sizeof all;
+        sysctlbyname("hw.memsize", &all, &len, nullptr, 0);
+        vm_statistics64_data_t v;
+        mach_msg_type_number_t c = HOST_VM_INFO64_COUNT;
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &v, &c);
+        const uint64_t avail = ((uint64_t) v.free_count + v.inactive_count + v.external_page_count + v.purgeable_count) * vm_page_size;
+        *total_b = (size_t) all;
+        *free_b = (size_t) (avail < all ? avail : all);
+        return kSuccess;
+    }
     MTL::Device* d = rt().dev;
     const uint64_t budget = d->recommendedMaxWorkingSetSize();
     const uint64_t used = d->currentAllocatedSize();
@@ -515,6 +551,15 @@ Error device_enable_peer_access(int, unsigned) { return fail(kErrorUnsupported);
 Error get_device_properties(DeviceProp* p, int dev) {
     if (dev != 0) return fail(kErrorInvalidValue);
     *p = DeviceProp{};
+    if (cpu_only()) {
+        size_t len = sizeof p->name, free_b = 0, all = 0;
+        if (sysctlbyname("machdep.cpu.brand_string", p->name, &len, nullptr, 0) != 0) std::snprintf(p->name, sizeof p->name, "CPU");
+        std::snprintf(p->gcnArchName, sizeof p->gcnArchName, "cpu");
+        p->warpSize = 32;
+        mem_get_info(&free_b, &all);
+        p->totalGlobalMem = all;
+        return kSuccess;
+    }
     MTL::Device* d = rt().dev;
     std::snprintf(p->name, sizeof p->name, "%s", d->name()->utf8String());
     std::snprintf(p->gcnArchName, sizeof p->gcnArchName, "%s", d->supportsFamily((MTL::GPUFamily) 1010) ? "apple10" : "apple9-or-older");
@@ -541,9 +586,9 @@ Error host_register(void* p, size_t bytes, unsigned) {
     if (((uintptr_t) p % pg) != 0) return fail(kErrorInvalidValue);
     Runtime& r = rt();
     const size_t n = (bytes + pg - 1) / pg * pg;
-    MTL::Buffer* b = r.dev->newBuffer(p, n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked, nullptr);
-    if (!b) return fail(kErrorMemoryAllocation);
-    Alloc a{b, b->gpuAddress(), (uint8_t*) b->contents(), n, true};
+    MTL::Buffer* b = cpu_only() ? nullptr : r.dev->newBuffer(p, n, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked, nullptr);
+    if (!b && !cpu_only()) return fail(kErrorMemoryAllocation);
+    Alloc a = b ? Alloc{b, b->gpuAddress(), (uint8_t*) b->contents(), n, true} : Alloc{nullptr, (uint64_t) (uintptr_t) p, (uint8_t*) p, n, true, true};
     alloc_log("host register", n);
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
@@ -660,8 +705,8 @@ Error stream_destroy(Stream s) {
     { std::lock_guard<std::mutex> lk(g_all_streams_mu);
       g_all_streams.erase(std::remove(g_all_streams.begin(), g_all_streams.end(), s), g_all_streams.end()); }
 #endif
-    s->tl->release();
-    s->q->release();
+    if (s->tl) s->tl->release();
+    if (s->q) s->q->release();
     delete s;
     return kSuccess;
 }
@@ -676,6 +721,7 @@ Error stream_synchronize(Stream st) {
 Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     flush(s);
+    if (cpu_only()) return kSuccess;
     return s->tl->signaledValue() >= s->submitted ? kSuccess : kNotReady;
 }
 Error stream_wait_event(Stream st, Event e, unsigned) {

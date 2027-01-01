@@ -268,7 +268,7 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter
   list(APPEND STRATA_METAL_HOST_SOURCES ${S}/kernels/loop_adapter_stub.cpp)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/engine/cpu_gemm.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/engine/cpu_gemm.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/cpu_window.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
 add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)

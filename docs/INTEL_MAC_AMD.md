@@ -203,6 +203,48 @@ start after a build compiles the kernels and took about 50 seconds; later ones t
 `--max-context` sets the window. 32K, 64K, 128K and 256K were tested. Larger ones start, but were very slow in the first version
 and have not been measured since.
 
+## Without the GPU
+
+`STRATA_CPU_ONLY=1` runs the whole model on the CPU: all layers, the experts, the output head and the sampling. No Metal device is
+opened. It needs a CPU with AVX2, FMA and F16C.
+
+```sh
+STRATA_CPU_ONLY=1 build/strata ...   # the same arguments as with the GPU, without --mtp, --draft dflash2 and --batch
+```
+
+For the chat server, set the variable before starting it. Pictures work too; `"gpu": false` in the config's `vision` section keeps their
+reader off the GPU as well.
+
+Measured on this Mac (UD-Q4_K_M, 2,048 tokens of code, 64 new tokens, 8 threads, tokens per second):
+
+| | Reading | Writing | AVX2 use, reading | AVX2 use, writing |
+| --- | --- | --- | --- | --- |
+| Strata, CPU only | 103 | 8.4 | 34% | 3.5% |
+| llama.cpp, our AVX2 build | 58.6 | 7.0 | 19% | 2.7% |
+| Strata with the Radeon | 649 | 24.5 | | |
+
+AVX2 use is the share of 858 billion multiplications a second, what the 8 cores reach in a loop of 4-bit products. 8-bit
+weights, which most matrices outside the experts have, need two instructions for 16 products: they can reach 54% of it at most, and our
+kernel alone reaches 45 to 48%. By layer type, while reading:
+
+| Work | Share of the time | AVX2 use |
+| --- | --- | --- |
+| Experts | 28% | 42% |
+| Recurrent layers: state, with its projections | 29% | 33% |
+| Recurrent layers: other matrices | 8% | 37% |
+| Attention: matrices | 8% | 39% |
+| Attention: keys and values | 4% | 22% |
+| Mixing of the residual streams | 15% | 26% |
+| Router and shared expert | 5% | 33% |
+| N-gram block | 1% | 27% |
+
+Writing waits for RAM, not for arithmetic: each token reads about 3 GB of weights, which at 8.4 tokens a second is 25 of the 31 GB/s this RAM
+delivers. `--suffix-draft 3` helps where text repeats, because several tokens then share one read: 8.4 → 13.0 on a code prompt, same output.
+
+The 64 tokens were the same as with the Radeon, and so were 48 after a 6,000-token prompt. On 1,024 tokens of two texts the loss was
+0.008 ± 0.006 above the GPU's, and the distance to llama.cpp was the same (KL 0.06). `STRATA_METAL_PROFILE=1` prints the time of each layer
+type; with `STRATA_CPU_PEAK_GMACS=858` also its AVX2 use.
+
 ## Accuracy
 
 The result is not bit-identical to other engines, because the CPU and the Radeon round differently, and which of them computes an
@@ -259,6 +301,7 @@ All are environment variables. The defaults are what we measured as best on this
 | `STRATA_METAL_OUT_RAM=0` | results of the large matrix steps in VRAM |
 | `STRATA_METAL_LOOK=0`, `STRATA_METAL_MARK=0` | the slower, plain hand-overs |
 | `STRATA_METAL_AHEAD=0`, `STRATA_METAL_CONC=0` | do not prepare the next token early; no overlapping steps on the Radeon |
+| `STRATA_CPU_ONLY=1` | everything on the CPU, see [Without the GPU](#without-the-gpu) |
 | `STRATA_METAL_PROFILE=1` | print how long the CPU and the Radeon took |
 
 ## Where the code is
@@ -269,6 +312,7 @@ All are environment variables. The defaults are what we measured as best on this
 | `src/engine/window.cpp` | writing, weight upload, VRAM planning |
 | `src/engine/prompt_big.inc`, `kernels/prompt_ml.metal` | reading in large groups |
 | `src/engine/cpu_moe.hpp`, `src/engine/cpu_gemm.cpp` | the experts on the CPU |
+| `src/engine/cpu_window.cpp`, `src/engine/cpu_simd.hpp` | the model without the GPU, and its AVX2 kernels |
 | `src/engine/expert_slots.hpp` | which experts are in VRAM |
 | `src/gguf_lite.cpp` | several GGUF files as one, and joined tables as their parts |
 | `kernels/qsa2.metal`, `kernels/gemv.metal` | attention for prompts, matrix kernels for writing |

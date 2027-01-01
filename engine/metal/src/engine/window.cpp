@@ -11,6 +11,7 @@
 // First version (MAC-PLAN Phase 3 start): windows of one token (no MTP drafts yet: --mtp-max-t 1), greedy.  The PLE
 // block's projections run on the GPU; its norms, gate and conv (10240 values) on the CPU between two command buffers
 // (layer 0 | layers 1..47 + head).
+#include "cpu_window.hpp"
 #include "cpu_gemm.hpp"
 #include "cpu_moe.hpp"
 #include "expert_slots.hpp"
@@ -6686,6 +6687,7 @@ namespace {
 std::string g_shard1;
 }
 void window_register(void* w);
+const std::string& mtp_wanted();
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
 void set_expert_profile(const char* path) { g_expert_profile = path ? path : ""; }
@@ -6716,6 +6718,8 @@ bool draft_vocab_whole_head() {
 // One decode window per process: the prompt path (Prefill::init) may bring it up before the Verifier does.
 namespace {
 Window* g_the_window = nullptr;
+std::unique_ptr<CpuWindow> g_cpu;   // STRATA_CPU_ONLY=1: this one instead, and no Window (so no Metal context) is ever made
+bool cpu_ready() { return g_cpu != nullptr && g_cpu->ready(); }
 }
 // The serve loop's idle hooks for an arena that is not elastic, and for a resident model (generate.cpp next_line,
 // STRATA_METAL_IDLE_RELEASE_MS)
@@ -6892,6 +6896,10 @@ int64_t mem_spare() {
     return settle(std::min<int64_t>(spare, -(int64_t) 1e9));
 }
 void* window_create() {
+    if (CpuWindow::wanted()) {
+        if (!g_cpu) { g_cpu = std::make_unique<CpuWindow>(); if (std::getenv("STRATA_METAL_PROFILE")) std::atexit([] { if (g_cpu) g_cpu->print_prof(); }); }
+        return g_cpu.get();
+    }
     if (g_the_window == nullptr) {
         g_the_window = new Window();
         if (std::getenv("STRATA_METAL_PROFILE")) std::atexit([] { if (g_the_window) g_the_window->print_prof(); });
@@ -6912,6 +6920,11 @@ void flush_stream_exit() {
     }
 }
 void window_destroy(void* w) {
+    if (w != nullptr && w == g_cpu.get()) {
+        if (std::getenv("STRATA_METAL_PROFILE")) g_cpu->print_prof();
+        g_cpu.reset();
+        return;
+    }
     if (w != nullptr && w == g_the_window) {
         if (g_stream_window == g_the_window) {
             g_the_window->stream_save_profile();
@@ -6925,6 +6938,17 @@ void window_destroy(void* w) {
 }
 bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int max_t, int64_t max_cells,
                  int64_t* n_vocab, std::string& err) {
+    if (CpuWindow::wanted()) {
+        if (!cpu_ready()) {
+            if (g_shard1.empty()) { err = "cpu window: the model shard is not set (--native SHARD1)"; return false; }
+            if (g_slot_cap > 0) { err = "STRATA_CPU_ONLY=1 runs one conversation at a time: start without --batch"; return false; }
+            if (!mtp_wanted().empty()) { err = "STRATA_CPU_ONLY=1 has no MTP draft layer: start without --mtp"; return false; }
+            if (!g_cpu->init(g, ss, g_shard1, max_t, max_cells, err)) return false;
+            resident_purge();
+        }
+        *n_vocab = g_cpu->vocab();
+        return true;
+    }
     Window* x = (Window*) w;
     if (!x->ready()) {
         if (g_shard1.empty()) { err = "metal window: the model shard is not set (--native SHARD1)"; return false; }
@@ -6945,12 +6969,15 @@ bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionSt
     return window_init(window_create(), g, ss, MAXT, max_cells, &nv, err);
 }
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     return ((Window*) w)->sample_slot_row(row, sp, hist, hist_len, tok, err);
 }
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len) {
+    if (g_cpu) { g_cpu->set_sampling(sp, hist, hist_len); return; }
     ((Window*) w)->set_sampling(sp, hist, hist_len);
 }
 void window_set_token_mask(void* w, const uint32_t* words, int64_t n_words, int rows) {
+    if (g_cpu) { g_cpu->set_token_mask(words, n_words, rows); return; }
     Window* win = (Window*) w;
     win->token_mask = words;
     win->token_mask_words = n_words;
@@ -6960,6 +6987,7 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
     // STRATA_LOGPOS (the quant yardstick, the KL harness): every window's head logits are read, also the prompt's
     // windows that sample nothing (head_sampling off)
     static const bool logpos = std::getenv("STRATA_LOGPOS") != nullptr;
+    if (g_cpu) { g_cpu->set_mrope(g_mrope_host); return g_cpu->run(T, tokens, pos0, head || logpos, out, err); }
     Window* win = (Window*) w;
     if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
     if (!head) return true;
@@ -6974,12 +7002,14 @@ void window_flush_archives() {
 void strata_metal_window_flush_archives() { strata::metal_engine::window_flush_archives(); }
 namespace strata::metal_engine {
 void window_reset(const strata::core::SessionState* ss) {
+    if (cpu_ready()) { g_cpu->reset(); return; }
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
     g_the_window->reset();
     g_the_window->activate(0);
 }
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
+    if (cpu_ready()) return g_cpu->checkpoint_save(c, err);
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     g_the_window->activate(g_the_window->set_of(ss));   // a batch slot's session: that slot's running state
     const bool ok = g_the_window->checkpoint_save(c, err);
@@ -6987,6 +7017,7 @@ bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strat
     return ok;
 }
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
+    if (cpu_ready()) return g_cpu->checkpoint_restore(c, err);
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     g_the_window->activate(g_the_window->set_of(ss));
     const bool ok = g_the_window->checkpoint_restore(c, err);
@@ -6994,36 +7025,41 @@ bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, co
     return ok;
 }
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     if (!((Window*) w)->slots_init(slots, err)) return false;
     if (!((Window*) w)->streaming()) resident_purge();   // the last step of a --batch start (window_init's note)
     return true;
 }
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool need_logits) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     const double t0 = now_ms();
     const bool ok = ((Window*) w)->run_slots(rows, S, tokens, pos, out, err, true, need_logits);
     ((Window*) w)->prof_add(true, now_ms() - t0);
     return ok;
 }
 bool window_run_slots_nohead(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     const double t0 = now_ms();
     const bool ok = ((Window*) w)->run_slots(rows, S, tokens, pos, nullptr, err, false);
     ((Window*) w)->prof_add(true, now_ms() - t0);
     return ok;
 }
 void window_zero_slot(void* w, int b) {
-    if (w != nullptr) ((Window*) w)->zero_slot(b);
+    if (w != nullptr && !g_cpu) ((Window*) w)->zero_slot(b);
 }
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     return g_the_window->slot_copy(into_slot, slot, upto, kv_only, err);
 }
 bool window_commit(void* w, int n_keep, std::string& err) {
+    if (g_cpu) return g_cpu->commit(n_keep, err);
     const double t0 = now_ms();
     const bool ok = ((Window*) w)->commit(n_keep, err);
     ((Window*) w)->prof_add(false, now_ms() - t0);
     return ok;
 }
 bool window_commit_slot_prefixes(void* w, const int* keep, std::string& err) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     const double t0 = now_ms();
     const bool ok = ((Window*) w)->commit_slot_prefixes(keep, err);
     ((Window*) w)->prof_add(false, now_ms() - t0);
@@ -7032,6 +7068,7 @@ bool window_commit_slot_prefixes(void* w, const int* keep, std::string& err) {
 bool window_mtp_draft_slots(void* w, int A, const int* slots, const int* first_row, const int* keep,
                             const int32_t* tok_rows, const int64_t* pos0, int max_steps, int32_t* out_drafts,
                             float* out_probs, float min_p, int* out_n, std::string& err) {
+    if (g_cpu) { err = "STRATA_CPU_ONLY=1 has no batch slots"; return false; }
     const double t0 = now_ms();
     const bool ok = ((Window*) w)->mtp_draft_slots(A, slots, first_row, keep, tok_rows, pos0, max_steps,
                                                    out_drafts, out_probs, min_p, out_n, err);
@@ -7039,13 +7076,16 @@ bool window_mtp_draft_slots(void* w, int A, const int* slots, const int* first_r
     return ok;
 }
 void window_mtp_reset_slot(void* w, int b) {
-    if (w) ((Window*) w)->mtp_reset_slot(b);
+    if (w && !g_cpu) ((Window*) w)->mtp_reset_slot(b);
 }
 bool window_mtp_ready(void* w) {
-    return w != nullptr && ((Window*) w)->mtp_ready();
+    return w != nullptr && !g_cpu && ((Window*) w)->mtp_ready();
 }
-bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
-const float* window_logits(void* w, int t) { return ((Window*) w)->logits_row(t); }
+bool window_copy_logits(void* w, int t, float* host) {
+    if (g_cpu) { const float* r = g_cpu->logits(t); if (r) std::memcpy(host, r, 4 * (size_t) g_cpu->vocab()); return r != nullptr; }
+    return ((Window*) w)->copy_logits(t, host);
+}
+const float* window_logits(void* w, int t) { return g_cpu ? g_cpu->logits(t) : ((Window*) w)->logits_row(t); }
 
 // the MTP hook (src/core/mtp.cpp under STRATA_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {
@@ -7055,6 +7095,7 @@ void window_register(void* w) { g_window = (Window*) w; }
 // the engine loads the drafter before the decode window exists: the path is kept and the window loads it at its init
 std::string g_mtp_path;
 int g_mtp_max_t = 0;
+const std::string& mtp_wanted() { return g_mtp_path; }
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     (void) err;
     // the MTP model in GGUF form (tools/mtp_pack.py) beside the rt directory: STRATA_METAL_MTP_GGUF, else
@@ -7084,6 +7125,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
+    if (cpu_ready()) { g_cpu->set_mrope(g_mrope_host); return g_cpu->prompt(tokens, n, pos0, embd_rows, on_chunk, err); }
     struct Rows {
         explicit Rows(const float* const* r) { g_embd_rows = r; }
         ~Rows() { g_embd_rows = nullptr; }
