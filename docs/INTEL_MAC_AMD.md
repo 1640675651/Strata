@@ -238,7 +238,7 @@ kernel alone reaches 45 to 48%. By layer type, while reading:
 | Router and shared expert | 5% | 33% |
 | N-gram block | 1% | 27% |
 
-Writing waits for RAM, not for arithmetic: each token reads about 3 GB of weights, which at 8.4 tokens a second is 25 of the 31 GB/s this RAM
+Writing waits for RAM, not for arithmetic: each token reads 3.2 GB of weights, which at 8.4 tokens a second is 27 of the 31 GB/s this RAM
 delivers. `--suffix-draft 3` helps where text repeats, because several tokens then share one read: 8.4 → 13.0 on a code prompt, same output.
 
 The 64 tokens were the same as with the Radeon, and so were 48 after a 6,000-token prompt. On 1,024 tokens of two texts the loss was
