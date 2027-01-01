@@ -7436,6 +7436,91 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_ONLY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/gpu/runtime.cpp",
+     "line": 53,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/cpu_window.cpp",
+     "line": 1363,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OUR_CHANGES.md:41",
+    "docs/INTEL_MAC_AMD.md:208",
+    "docs/INTEL_MAC_AMD.md:212",
+    "docs/INTEL_MAC_AMD.md:304"
+   ],
+   "first_commit": "67458dfddb",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "67458dfddb",
+   "last_date": "2027-01-01",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Metal build on a CPU with AVX2: the whole model runs on the CPU and no GPU is opened. Without MTP, DFlash2 and --batch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CPU_PEAK_GMACS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/cpu_window.cpp",
+     "line": 1321,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/cpu_window.cpp",
+     "line": 1321,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_MAC_AMD.md:246"
+   ],
+   "first_commit": "67458dfddb",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "67458dfddb",
+   "last_date": "2027-01-01",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "With STRATA_CPU_ONLY=1 and STRATA_METAL_PROFILE=1: the CPU's peak in billions of multiplications a second; the profile then shows each step's share of it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPU_YMM",
    "backends": [
     "cpu"

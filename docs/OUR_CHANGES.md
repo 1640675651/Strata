@@ -38,6 +38,7 @@ Core i9-9980HK and Radeon Pro 5500M (4 GB), macOS 13. Upstream does not run on t
 | CPU/GPU split of the prompt's experts chosen from this machine's measured speeds | reading 418 → 445 (700 tokens), no change at 2,048; with 4 CPU threads 404 → 460 | no: `STRATA_METAL_PROMPT_COSTS=auto` | `bf3bcb7` |
 | The picture reader compiles on an Intel Mac and runs on the CPU | pictures work: 3 to 16 s each | with a `vision` section in the config | `5f622c1`, branch `intel-amd-metal` only |
 | Pictures read on the Radeon, with VRAM borrowed only for that time | 2.7 → 0.6 s (small), 15.9 → 3.0 s (large) | no: `"gpu": true` in that section | `2de2f66`, branch `intel-amd-metal` only |
+| The whole model on the CPU, without the GPU ([details](INTEL_MAC_AMD.md#without-the-gpu)) | no GPU needed: reading 103, writing 8.4 (2,048); our llama.cpp build on the CPU: 58.6 and 7.0 | no: `STRATA_CPU_ONLY=1` | `67458dfdd` |
 
 ## Intel Arc A770
 
