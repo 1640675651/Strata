@@ -6,18 +6,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 #include "strata/platform/posix_io_compat.hpp"
 #include <dpct/dpct.hpp>
 #include <sycl/sycl.hpp>
-#include <thread>
-#include <atomic>
-#include <algorithm>
-#include <utility>
-#include <stdexcept>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #endif
@@ -26,6 +25,44 @@ namespace strata::core {
 
 namespace {
 constexpr size_t kRing = 512;   // blobs alive at once: the prompt path holds a layer's worth of streamed experts
+
+// Publish only whole slabs. Readers can start as soon as their destinations are
+// ready, while the main thread keeps allocating on the original SYCL queue.
+struct MirrorReaders {
+    std::mutex mutex;
+    std::condition_variable wake;
+    size_t next = 0, ready = 0;
+    bool closed = false;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+
+    void publish(size_t count) {
+        { std::lock_guard<std::mutex> lock(mutex); ready = count; }
+        wake.notify_all();
+    }
+    bool claim(size_t& index) {
+        std::unique_lock<std::mutex> lock(mutex);
+        wake.wait(lock, [&] { return next < ready || closed; });
+        if (next == ready || failed.load()) return false;
+        index = next++;
+        return true;
+    }
+    void finish() {
+        { std::lock_guard<std::mutex> lock(mutex); closed = true; }
+        wake.notify_all();
+        for (auto& worker : workers) worker.join();
+        workers.clear();
+    }
+    ~MirrorReaders() {
+        // If allocating a slab or starting a thread throws, stop the workers
+        // before the buffers and their lookup tables go out of scope.
+        if (!workers.empty()) {
+            failed.store(true);
+            finish();
+        }
+    }
+};
+
 #if !defined(_WIN32)
 double mem_free_gib() {   // MemFree, not MemAvailable: the page cache is what the mirror's chunks would be carved from
     unsigned long long kb = 0;
@@ -197,12 +234,51 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
         ~ChunkCleanup() { if (armed) for (uint8_t* c : v) if (c) sycl::free(c, dpct::get_in_order_queue()); }
     } cleanup{chunks};
     std::vector<uint8_t*> ptrs(take.size(), nullptr);
+    chunks.reserve(take.size());   // push_back must not throw after malloc_host succeeds
+#if defined(_WIN32)
+    const char* pipeline = std::getenv("STRATA_A770_MIRROR_PIPELINE");
+    const char* readers = std::getenv("STRATA_STAGER_PRIVATE_READS");
+    const bool want_overlap = pipeline && std::strcmp(pipeline, "1") == 0;
+    const bool want_readers = readers && std::strcmp(readers, "1") == 0;
+    const bool a770 = is_alch && (want_overlap || want_readers) &&
+        dpct::get_in_order_queue().get_device().get_info<sycl::info::device::name>().find("A770") != std::string::npos;
+    const bool overlap = a770 && want_overlap;
+    const bool independent = a770 && want_readers;
+#else
+    constexpr bool overlap = false, independent = false;
+#endif
+    MirrorReaders jobs;
+    auto start_readers = [&] {
+        for (int i = 0; i < std::max(1, threads); ++i)
+            jobs.workers.emplace_back([&] {
+                try {
+                    std::optional<ReadBatch> batch;
+                    if (independent) batch.emplace();
+                    size_t j;
+                    while (jobs.claim(j)) {
+                        const auto [l, e] = take[j];
+                        if (!read_staged(l, e, ptrs[j], (size_t) lay.bytes[(size_t) l], batch ? &*batch : nullptr)) {
+                            jobs.failed.store(true);
+                            return;
+                        }
+                    }
+                } catch (...) {
+                    jobs.failed.store(true);
+                }
+            });
+    };
+    if (overlap) start_readers();
+    size_t count = take.size();
     uint64_t placed = 0;
     uint8_t* cur = nullptr;
     uint64_t cur_off = 0, cur_size = 0;
     for (size_t j = 0; j < take.size(); ++j) {
         const uint64_t b = (lay.bytes[(size_t) take[j].first] + 255) / 256 * 256;
         if (cur == nullptr || cur_off + b > cur_size) {
+            if (overlap && j > 0) {
+                if (jobs.failed.load()) break;
+                jobs.publish(j);
+            }
             // never smaller than one blob, so a single blob past chunk_bytes still fits its chunk
             const uint64_t want = std::max(b, std::min<uint64_t>(chunk_bytes, total - placed));
             uint8_t* nc = nullptr;
@@ -217,8 +293,7 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
                     std::fprintf(stderr, "strata: USM host mirror reached driver pinned ceiling at %llu MiB (%zu experts); "
                                          "remaining cold experts stay on disk/ring\n",
                                  (unsigned long long) (placed >> 20), j);
-                    take.resize(j);
-                    ptrs.resize(j);
+                    count = j;   // readers may still be using the prefix of both vectors
                     total = placed;
                     err.clear();
                     break;
@@ -235,23 +310,10 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
         cur_off += b;
         placed += b;
     }
-    std::atomic<size_t> next{0};
-    std::atomic<bool> bad{false};
-    std::vector<std::thread> ts;
-    try {
-        for (int i = 0; i < std::max(1, threads); ++i)
-            ts.emplace_back([&] {
-                for (size_t j; (j = next.fetch_add(1)) < take.size() && !bad.load();) {
-                    const auto [l, e] = take[j];
-                    if (!read_into(l, e, ptrs[j], (size_t) lay.bytes[(size_t) l])) bad.store(true);
-                }
-            });
-    } catch (...) {
-        for (auto& th : ts) if (th.joinable()) th.join();   // join before the cleanup frees, and before unwinding
-        throw;
-    }
-    for (auto& th : ts) th.join();
-    if (bad.load()) {
+    if (!overlap) start_readers();
+    if (!jobs.failed.load()) jobs.publish(count);
+    jobs.finish();
+    if (jobs.failed.load()) {
         err = "mirror: reading an expert from the GGUF failed";
         return -1;
     }
@@ -261,12 +323,12 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
     mirror_bytes_ = total;
     mirror_ptr_.assign((size_t) (n_layers_ * n_expert_), nullptr);
     layer_first_.assign((size_t) n_layers_, nullptr);
-    for (size_t j = 0; j < take.size(); ++j) {
+    for (size_t j = 0; j < count; ++j) {
         const auto [l, e] = take[j];
         mirror_ptr_[(size_t) (l * n_expert_ + e)] = ptrs[j];
         if (layer_first_[(size_t) l] == nullptr) layer_first_[(size_t) l] = ptrs[j];
     }
-    return (int64_t) take.size();
+    return (int64_t) count;
 }
 
 bool GgufExpertSource::pinned(int64_t layer, int64_t expert) const {
@@ -283,7 +345,36 @@ const uint8_t* GgufExpertSource::device_alias(int64_t layer, int64_t expert) con
     return layer_first_[(size_t) layer];
 }
 
+GgufExpertSource::ReadBatch::~ReadBatch() {
+    for (const auto& item : readers_) if (item.second >= 0) strata::platform::posix_close(item.second);
+}
+
+int GgufExpertSource::ReadBatch::reader(int fd) {
+#if defined(_WIN32)
+    // Independent file objects let workers read one GGUF concurrently. Reopen
+    // the original object so a path replacement cannot select a different file.
+    auto [it, first] = readers_.try_emplace(fd, -1);
+    if (first) {
+        const intptr_t base = ::_get_osfhandle(fd);
+        if (base != -1) {
+            HANDLE h = ::ReOpenFile(reinterpret_cast<HANDLE>(base), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_RANDOM_ACCESS);
+            if (h != INVALID_HANDLE_VALUE) {
+                it->second = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+                if (it->second < 0) ::CloseHandle(h);
+            }
+        }
+    }
+    if (it->second >= 0) return it->second;
+#endif
+    return fd;  // Reopening is an optimization. Keep the original read path on failure.
+}
+
 bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) const {
+    return read_staged(layer, expert, dst, bytes, nullptr);
+}
+
+bool GgufExpertSource::read_staged(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes, ReadBatch* batch) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || dst == nullptr) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     const auto& fm = lay.fmt[(size_t) layer];
@@ -292,7 +383,8 @@ bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, si
     const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
     const uint64_t at[3] = {0, fm.up_off, fm.down_off};
     for (int r = 0; r < 3; ++r) {
-        const int fd = fds_[(size_t) layer_fd_[(size_t) (3 * layer + r)]];
+        const int original = fds_[(size_t) layer_fd_[(size_t) (3 * layer + r)]];
+        const int fd = batch ? batch->reader(original) : original;
         const uint64_t src = lay.gguf_off[(size_t) (3 * layer + r)] + per[r] * (uint64_t) expert;
         uint64_t done = 0;
         while (done < per[r]) {

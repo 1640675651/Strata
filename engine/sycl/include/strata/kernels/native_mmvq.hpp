@@ -164,6 +164,15 @@ bool native_qwen4_shared_down(const void* weights, const float* x, const uint16_
 // Project Qwen4 GDN's distinct QKV and gate widths from the same activation.
 bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* xq,
                               float* qkv, float* gate, int ncols, void* stream);
+// Independent raw Q8_0 projections of the same Q8_1 input on Alchemist. The caller
+// supplies disjoint output buffers. False leaves the ordinary launches to the caller.
+struct Qwen4Q8Projection {
+    const void* weights;
+    float* out;
+    int rows;
+};
+bool native_qwen4_group_q8(const void* xq, int ncols, void* stream,
+                           Qwen4Q8Projection a, Qwen4Q8Projection b, Qwen4Q8Projection c = {});
 /// Two registered Qwen4 Q8_0 projections share a launch for 1..8 verifier rows.
 bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
                              int n_in, int n_out, int ncols, void* stream);

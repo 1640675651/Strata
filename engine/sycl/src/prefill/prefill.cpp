@@ -648,6 +648,7 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    bool private_reads = false;
 
     bool init(size_t blob_bytes, int nthreads) {
         if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
@@ -745,6 +746,10 @@ struct Stager {
                 if (quit) return;
                 seen = gen;
             }
+            // Cache one handle per file on this worker only for this generation.
+            // A later model could reuse the same descriptor numbers.
+            std::optional<core::GgufExpertSource::ReadBatch> readers;
+            if (private_reads) readers.emplace();
             for (;;) {
                 active.fetch_add(1, std::memory_order_acq_rel);
                 const int j = claim(seen);
@@ -777,7 +782,7 @@ struct Stager {
                 }
                 const Job& jb = jobs[(size_t) j];
                 if (jb.gsrc != nullptr) {
-                    if (!jb.gsrc->read_into(jb.l, jb.e, buf[b], jb.bytes)) {
+                    if (!jb.gsrc->read_staged(jb.l, jb.e, buf[b], jb.bytes, readers ? &*readers : nullptr)) {
                         std::fprintf(stderr, "prefill: reading expert %d of layer %d from the GGUF failed\n", jb.e, jb.l);
                         std::memset(buf[b], 0, jb.bytes);
                     }
@@ -1884,6 +1889,12 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
                                                   : std::max(2, std::min(4, hw / 4));
         if (all_res && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 2;
         else if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+#if defined(_WIN32)
+        const char* readers = std::getenv("STRATA_STAGER_PRIVATE_READS");
+        m.stager->private_reads = readers && std::strcmp(readers, "1") == 0 &&
+            strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Alchemist &&
+            m.cs->get_device().get_info<sycl::info::device::name>().find("A770") != std::string::npos;
+#endif
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);

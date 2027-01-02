@@ -38,6 +38,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <map>
 #include <cstdint>
 #include <chrono>
@@ -47,6 +48,7 @@
 namespace strata::kernels { class SyclBitplaneHead; }
 
 namespace strata::core {
+class A770Events;
 
 class NativeHead;
 class RemoteExpertOpt;
@@ -504,6 +506,7 @@ private:
     // (a split point: the next segment is submitted as soon as the pool publishes its plan, while the CPU rows run).
     std::function<bool(int64_t, int)> step_hook_;
     std::function<bool(int64_t, int)> step_hook2_;
+    std::shared_ptr<A770Events> a770_events_;   ///< shared by serial replays of this verifier only
     std::vector<dpct::experimental::command_graph_exec_ptr> seg_[strata::kernels::kWindowMaxT + 1];
     std::vector<std::pair<int64_t, int>> seg_at_[strata::kernels::kWindowMaxT + 1];   ///< the (layer, group) after segment i; the last has none
     std::vector<char> seg_kind_[strata::kernels::kWindowMaxT + 1];                    ///< 1: a serve point, 0: a split point

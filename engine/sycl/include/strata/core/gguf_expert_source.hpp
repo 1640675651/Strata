@@ -41,6 +41,20 @@ public:
     /// prompt path's stager threads read the streamed experts themselves instead of holding ring pointers that a
     /// later blob() call overwrites (the 80k-token run of 2026-09-30 streamed ~1,900 blobs per chunk through 512 slots).
     bool read_into(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) const;
+
+    // One mirror or staging worker owns this for one job list only. Do not retain descriptors
+    // across lists, since reopening the model can reuse the original fd numbers.
+    class ReadBatch {
+    public:
+        ReadBatch() = default;
+        ReadBatch(const ReadBatch&) = delete;
+        ReadBatch& operator=(const ReadBatch&) = delete;
+        ~ReadBatch();
+        int reader(int fd);
+    private:
+        std::unordered_map<int, int> readers_;
+    };
+    bool read_staged(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes, ReadBatch* batch) const;
     int64_t reads() const override { return reads_; }
 
     /// SYCL port, plan item 2: the experts that did not fit the VRAM cache, read once into pinned host memory the

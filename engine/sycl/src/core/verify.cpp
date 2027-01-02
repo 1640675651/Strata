@@ -1,4 +1,7 @@
 #define DPCT_PROFILING_ENABLED
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include <initializer_list>
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
@@ -7,6 +10,7 @@
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include <type_traits>
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_doorbell.hpp"
@@ -92,6 +96,8 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+#include "a770_events.hpp"
 
 namespace strata::core {
 namespace {
@@ -254,7 +260,12 @@ const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_VERIFY_STEPPED=1 (opt-in, Arc A-series): see Verifier::step_hook_.  STRATA_VERIFY_PIPE=0 serves without the
 // helper thread (serial segments) for A/B runs.
-const bool g_stepped = env_on("STRATA_VERIFY_STEPPED");
+bool env_equals(const char* name, const char* expected) {
+    const char* value = std::getenv(name);
+    return value && std::strcmp(value, expected) == 0;
+}
+const bool g_a770_events = env_equals("STRATA_A770_EVENTS", "1");
+const bool g_stepped = g_a770_events || env_on("STRATA_VERIFY_STEPPED");
 
 // STRATA_PIPE_HELPER_SIBLING=1 (opt-in, stepped mode): the host thread is pinned to one logical CPU and a std::thread
 // inherits that mask, so the pipelined serve's pool helper and the main thread's flag-A wait share one CPU and the
@@ -484,6 +495,8 @@ void test_pool_delay(int64_t window, int64_t step) {
 bool Verifier::release_gpu_waits(int timeout_ms) try {
     released_.store(true);
     trace_ev("RELEASE", -1, -1, timeout_ms);
+    const auto events = std::atomic_load(&a770_events_);
+    const bool signalled = !events || events->cancel();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
@@ -505,7 +518,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) try {
         }
     }
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
-    return true;
+    return signalled;
 } catch (...) {
     return false;   // the runtime may already be tearing down (the watchdog's path ends the engine)
 }
@@ -664,6 +677,12 @@ Verifier::~Verifier() {
         for (auto& v : seg_)
             for (auto* e : v)
                 if (e) delete e;
+        // Release the events only after the executable graphs that reference them.
+        if (a770_events_) {
+            std::atomic_store(&a770_events_, std::shared_ptr<A770Events>{});
+            if (skip_) sycl::free(skip_, dpct::get_in_order_queue());
+            if (slot_off_d_) sycl::free(slot_off_d_, dpct::get_in_order_queue());
+        }
         if (commit_exec_) delete (commit_exec_);
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
         routing_audits.erase(this);
@@ -1327,7 +1346,27 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_) {
+    if (g_a770_events) {
+        if (!env_equals("STRATA_DOORBELL_CHECK", "1") || !env_equals("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1") ||
+            !env_equals("SYCL_UR_USE_LEVEL_ZERO_V2", "0") || !env_equals("UR_LOADER_USE_LEVEL_ZERO_V2", "0")) {
+            err = "A770 events require STRATA_DOORBELL_CHECK=1, immediate lists and the V1 Level Zero adapter";
+            return false;
+        }
+        if (all_resident_ || device_plan_ || ep_on() || always_publish_ || verify_eager_on() ||
+            remote_opt_ || !hits.d_res || !hits.h_res || !hits.cache_base || !hits.slot_off ||
+            hits.n_slots <= 0 || !strata::kernels::cpu::expert_layout().native || g.n_layers != 40 ||
+            g.n_embd != 2048 || ss.k != 8 || g.n_expert <= 0 || g.n_expert > 512 ||
+            lb_ != 0 || le_ != g.n_layers) {
+            err = "A770 events require a single Qwen4 card with fixed VRAM slots and CPU experts";
+            return false;
+        }
+        try {
+            auto events = std::make_shared<A770Events>();
+            events->init(*cs_, g.n_layers);
+            std::atomic_store(&a770_events_, std::move(events));
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    }
+    if (all_resident_ || device_plan_ || a770_events_) {
         bool ok2 = true;
         if (device_plan_)
             ok2 = DPCT_CHECK_ERROR(skip_ = (uint32_t *)sycl::malloc_device(
@@ -1350,6 +1389,15 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         DPCT1026: The call to cudaGetLastError was removed because this
         functionality is redundant in SYCL.
         */
+        if (a770_events_) {
+            if (!ok2 || !slot_off_d_) { err = "cannot build the A770 expert slot offsets"; return false; }
+            // resident_plan_ep interprets a nonnegative peer entry as a covered miss.
+            // All such experts run on the CPU. No peer address is accessed.
+            auto& q = dpct::get_in_order_queue();
+            skip_ = sycl::malloc_device<uint32_t>(g.n_expert, q);
+            if (!skip_) { err = "cannot allocate the A770 CPU expert mask"; return false; }
+            q.memset(skip_, 0, g.n_expert * sizeof(uint32_t)).wait_and_throw();
+        }
         if (!ok2) {; all_resident_ = false; device_plan_ = false; }
     }
     if (ep_on() && !ep_init(err)) return false;
@@ -1440,7 +1488,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
+    // One route and one merge per layer. Keep larger windows on the segmented path.
+    const bool events = a770_events_ && step_hook_ && T <= 8 && !batch_rec_;
+    const int G = (split_ && T >= 2 && !batch_rec_ && !events) ? 2 : 1;   // a batch window is one group
     const bool self_commit = T == 1 && !batch_rec_ && !g_qfuse() && one_token_self_commit() &&
                               !self_commit_off_;   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -1515,6 +1565,19 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
 
+    // A single grid can run the independent projections of the same Q8_1 input.
+    // Their output buffers do not overlap. Leave individual timestamps intact.
+    static const bool group_q8 = env_equals("STRATA_A770_PARALLEL_PROJECTIONS", "1");
+    const bool group_inputs = group_q8 && !batch_rec_ && !prof_on_ && !ep_on() &&
+        G == 1 && T <= 4 && N == 2048 && g.n_layers == 40 &&
+        strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist;
+    // Only the read-only verifier windows use the ordinary multi-token kernel.
+    // The single-token Xe recurrence and the later state commit keep their own paths.
+    static const bool enable_gdn_q8 = env_equals("STRATA_A770_GDN_Q8", "1");
+    const bool a770_gdn_q8 = enable_gdn_q8 && !batch_rec_ && !prof_on_ && !ep_on() &&
+        G == 1 && T >= 2 && T <= 4 && !self_commit && !g_qfuse() && !env_on("STRATA_GDN_SPLIT") &&
+        N == 2048 && g.n_layers == 40 && C == 8192 && HK == 16 && HV == 32 && ZV == 4096 &&
+        strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist;
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
     {
@@ -1730,6 +1793,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #if defined(STRATA_Q4S_BMG_AOT)
                 paired = pair_q8(wqkv, wg, qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, int(C), int(ZV));
 #endif
+                if (!paired && group_inputs && wqkv->native_type == 8 && wg->native_type == 8) {
+                    paired = native_qwen4_group_q8(xq_, n, cs,
+                        {wqkv->native_data, qkv + size_t(tb) * C, int(C)},
+                        {wg->native_data, z_ + size_t(tb) * ZV, int(ZV)});
+                    if (paired && std::getenv("STRATA_VERIFY_NODES") && l == lb_)
+                        std::fprintf(stderr, "strata verify: grouped A770 Q8 GDN inputs, %d rows\n", n);
+                }
                 // The dummy GDN output is idle during these two projections.
                 float* gdn_scratch = y_dummy_ + size_t(tb) * ZV;
                 const bool prepared_q5 = !paired && wqkv->native_type == 13 && wg->native_type == 13 &&
@@ -1829,10 +1899,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         quantized_gdn_output = gdn_try_qwen4_readonly_norm(
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                             y_, (int) HK, (int) HV, te, cs, xq_);
-                    if (!quantized_gdn_output)
+                    if (!quantized_gdn_output) {
+                        // The preceding QKV and gate products have consumed xq_ on this queue.
+                        // Write y_ and its Q8_1 image in the same normalization kernel.
                         gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                             (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
-                                            g_qfuse() ? (void*) xq_ : nullptr);
+                                            (g_qfuse() || a770_gdn_q8) ? (void*) xq_ : nullptr);
+                        quantized_gdn_output = a770_gdn_q8;
+                    }
                 }
                 stamp(l, 6, grp);
                 if (!quantized_gdn_output && !g_qfuse())
@@ -1880,7 +1954,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #if defined(STRATA_Q4S_BMG_AOT)
                 kv_paired = pair_q8(wk, wv, k_rows, v_rows, int(NKV * HD), int(NKV * HD));
 #endif
-                if (!kv_paired && !(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
+                // qfull_ has its own storage and stays live through K/V append.
+                const bool qkv_grouped = !kv_paired && group_inputs && wq->native_type == 8 &&
+                    wk->native_type == 8 && wv->native_type == 8 &&
+                    native_qwen4_group_q8(xq_, n, cs,
+                        {wq->native_data, qfull_ + tb * NH * 2 * HD, int(NH * 2 * HD)},
+                        {wk->native_data, k_rows, int(NKV * HD)}, {wv->native_data, v_rows, int(NKV * HD)});
+                if (qkv_grouped && std::getenv("STRATA_VERIFY_NODES") && qi == 0)
+                    std::fprintf(stderr, "strata verify: grouped A770 Q8 QKV inputs, %d rows\n", n);
+                if (!qkv_grouped && !kv_paired && !(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
                       native_q8_0_packed_pair(wk->native_data, wv->native_data, xq_, k_rows, v_rows,
                                               (int)N, (int)(NKV * HD), n, cs))) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, k_rows, (int)N, (int)(NKV * HD), n, cs);
@@ -1975,8 +2057,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     }
                 }
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
+                if (!qkv_grouped)
+                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                (int) (NH * 2 * HD), n, cs);
                 if (qb) {
                     if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                         native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -2292,7 +2375,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 dpct::sync_barrier(ev_fork_, cs);
                 (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
             }
-            if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
+            if (events) a770_events_->record(*cs, l - lb_, true);
+            else if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
         }
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
@@ -2515,7 +2599,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             stamp(l, 20, grp);
         } else {
-            if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
+            if (events) {
+                // Plan only the resident rows on the GPU while the CPU handles every miss.
+                resident_plan_ep(ids_ + tb * K, n * (int)K, (int)K, hits_.d_res + l * NE,
+                                 reinterpret_cast<const int32_t*>(skip_), 1, (int)NE, hits_.cache_base,
+                                 slot_off_d_, (long long)hits_.blob, pl, capx, cs, m_plan_err_);
+            } else if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!lean) copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
@@ -2525,27 +2614,31 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
-            // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
-            if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
-            if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
-            else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
-            if (!lean && sink_.pcie_mode == 2) {                 // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (events) {
+                a770_events_->record(*cs, l - lb_, false);
+            } else {
+                // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
+                if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
+                if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
+                else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
+                if (!lean && sink_.pcie_mode == 2) {                 // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+                }
+                stamp(l, 21, grp);
+                // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
+                // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
+                if (!lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);   // (lean: the device plan leaves it empty)
+                stamp(l, 22, grp);
             }
-            stamp(l, 21, grp);
-            // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            if (!lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);   // (lean: the device plan leaves it empty)
-            stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 if (!lean) wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
-                wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);   // the CPU's share is in the mapped rows
+                if (!events) wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
@@ -2831,10 +2924,14 @@ bool Verifier::capture_segments(int T, std::string& err) try {
         dpct::experimental::command_graph_ptr gph = nullptr;
         dpct::experimental::end_recording(cs_, &gph);
         if (gph == nullptr) { err = "verify: segment capture produced no graph"; return false; }
-        seg_[T].push_back(new sx::command_graph<sx::graph_state::executable>(gph->finalize()));
-        delete gph;
+        std::unique_ptr<std::remove_pointer_t<decltype(gph)>> recording(gph);
+        auto exec = std::make_unique<sx::command_graph<sx::graph_state::executable>>(recording->finalize());
+        seg_[T].push_back(exec.get());
+        exec.release();
         return true;
     };
+    auto* events = T <= 8 ? a770_events_.get() : nullptr;
+    if (events) events->capturing();
     auto boundary = [&](int64_t l, int grp, char kind) -> bool {
         if (!close_segment()) return false;
         seg_at_[T].push_back({l, grp});
@@ -2845,13 +2942,22 @@ bool Verifier::capture_segments(int T, std::string& err) try {
     dpct::experimental::begin_recording(cs_);
     step_hook_ = [&](int64_t l, int grp) { return boundary(l, grp, 1); };
     static const bool split_on = [] { const char* e = std::getenv("STRATA_VERIFY_SPLIT"); return !(e && e[0] == '0'); }();
-    if (split_on) step_hook2_ = [&](int64_t l, int grp) { return boundary(l, grp, 0); };
+    if (!events && split_on) step_hook2_ = [&](int64_t l, int grp) { return boundary(l, grp, 0); };
     std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
+    bool ok = false;
+    try {
+        ok = record_window(T, cs_, rerr);
+    } catch (...) {
+        dpct::experimental::command_graph_ptr partial = nullptr;
+        try { dpct::experimental::end_recording(cs_, &partial); } catch (...) {}
+        delete partial;
+        throw;
+    }
     step_hook_ = nullptr;
     step_hook2_ = nullptr;
     const bool closed = close_segment();
-    if (!ok || !closed) {
+    if (!ok || !closed || (events && (!events->recorded() || seg_[T].size() != 1))) {
+        if (events && ok && closed) err = "A770 event capture failed. Check the V1 Level Zero adapter.";
         for (auto* e : seg_[T]) delete e;
         seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
         if (err.empty()) err = "verify: segment capture: " + rerr;
@@ -2861,7 +2967,11 @@ bool Verifier::capture_segments(int T, std::string& err) try {
         std::fprintf(stderr, "strata verify: the %d-token window as %zu graph segments\n", T, seg_[T].size());
     return true;
 }
-catch (sycl::exception const& exc) {
+catch (std::exception const& exc) {
+    step_hook_ = nullptr;
+    step_hook2_ = nullptr;
+    for (auto* e : seg_[T]) delete e;
+    seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
     err = std::string("verify: segment capture: ") + exc.what();
     return false;
 }
@@ -3413,7 +3523,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("staged; launching\n");
     static Clock::time_point t_prev_end;   // SYCL port timing: where does a round's wall clock go?
     const Clock::time_point t_launch = Clock::now();
-    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if ((ar_on() || a770_events_) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     {   // SYCL port: on an Arc A750 the first window after other GPU work (a prefill, the previous request) never
         // started when it was launched behind that work still in flight on another queue (no GPU breadcrumb, 20 s
         // timeout, the engine dies). Letting the other queues drain before every window removes it (9 of 9 three-request runs pass; before, almost all
@@ -3477,15 +3587,41 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (remote_opt_) { err = "verify: STRATA_VERIFY_STEPPED does not serve --remote-expert-opt"; return false; }
         const int Gs = groups_[T] > 0 ? groups_[T] : 1;
         double st_wait = 0, st_pool = 0;
+        auto* events = T <= 8 ? a770_events_.get() : nullptr;
+        if (events) {
+            if (Gs != 1 || !pool || seg_[T].size() != 1 || !seg_at_[T].empty()) {
+                err = "invalid A770 event replay";
+                return false;
+            }
+            // A stale table leaves rows uncomputed. Check after possible prefill loans,
+            // and drain the preceding replay before resetting any host-visible event.
+            std::vector<int32_t> resident((size_t)g.n_layers * g.n_expert);
+            cs_->memcpy(resident.data(), hits_.d_res, resident.size() * sizeof(int32_t)).wait_and_throw();
+            if (std::any_of(resident.begin(), resident.end(), [&](int32_t slot) { return slot >= hits_.n_slots; })) {
+                err = "A770 expert slot exceeds the captured slot table";
+                return false;
+            }
+            if (!std::equal(resident.begin(), resident.end(), h_res_)) {
+                err = "A770 expert placement differs between CPU and GPU";
+                return false;
+            }
+        }
         std::vector<char> submitted(seg_[T].size(), 0);
         // one serve: segment i drained (the ring's payload is in mapped memory); run the pool - on a helper thread
         // when `nxt` is a split segment, which is submitted as soon as the pool publishes its plan (flag A) - then
         // raise flags B and M before the following segment is submitted
         auto serve = [&](int64_t l, int grp, size_t nxt) -> bool {
             const Clock::time_point a = Clock::now();
-            cs_->wait();
-            const Clock::time_point b = Clock::now();
             const uint32_t want = (uint32_t) ((l - lb_) * Gs + grp + 1);
+            if (events) {
+                events->wait_route(l - lb_);
+                if (!strata::kernels::doorbell_wait_payload(h_seq_, h_x_, (int64_t)T * g.n_embd,
+                                                           h_ids_, h_w_, (int64_t)T * ss.k, want, 120)) {
+                    err = "incomplete A770 route at layer " + std::to_string(l);
+                    return false;
+                }
+            } else cs_->wait();
+            const Clock::time_point b = Clock::now();
             if (*(volatile uint32_t*) h_seq_ < want) {
                 err = "verify (stepped): layer " + std::to_string(l) + " did not ring after its queue drained (seq " +
                       std::to_string(*(volatile uint32_t*) h_seq_) + ", want " + std::to_string(want) + ")";
@@ -3506,7 +3642,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 *(volatile uint32_t*) h_flagA_ = want;
             };
             // segment nxt ends at a split point: it is the plan copy + VRAM groups, whose only host wait is flag A
-            const bool split = nxt < seg_kind_[T].size() && seg_kind_[T][nxt] == 0;
+            const bool split = !events && nxt < seg_kind_[T].size() && seg_kind_[T][nxt] == 0;
             static const bool pipe = [] { const char* e = std::getenv("STRATA_VERIFY_PIPE"); return !(e && e[0] == '0'); }();
             if (pipe && split) {
                 try {
@@ -3536,6 +3672,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (*(volatile uint32_t*) h_flagA_ != want) empty_plan();
             }
+            if (events && sink_.counts[2] != 0) {
+                copy_->wait();
+                err = "A770 events require --pcie-frac 0";
+                return false;
+            }
             if (sink_.counts[2] != 0) copy_->wait();   // fetch_dma's copies and its flag-B host task
             std::atomic_thread_fence(std::memory_order_seq_cst);
             raise_flag(h_flagB_, want);
@@ -3553,7 +3694,14 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             return true;
         };
         try {
-            for (size_t i = 0; i < seg_[T].size() && le == 0; ++i) {
+            if (events) {
+                events->begin();
+                cs_->ext_oneapi_graph(*seg_[T][0]);
+                for (int64_t l = lb_; l < le_; ++l) {
+                    if (!serve(l, 0, 0)) { le = 1; break; }
+                    events->publish();
+                }
+            } else for (size_t i = 0; i < seg_[T].size() && le == 0; ++i) {
                 const bool has_entry = i < seg_at_[T].size();
                 if (!submitted[i]) cs_->ext_oneapi_graph(*seg_[T][i]);   // (a split segment: its serve submitted it)
                 if (has_entry && seg_kind_[T][i] == 1 && !serve(seg_at_[T][i].first, seg_at_[T][i].second, i + 1)) {
@@ -3562,9 +3710,16 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
         } catch (const std::exception& e) { err = std::string("verify (stepped): ") + e.what(); le = 1; }
+        catch (...) { err = "verify: stepped replay failed"; le = 1; }
         ms_wait += st_wait;
         ms_pool += st_pool;
-        if (le != 0) return false;
+        if (le != 0) {
+            if (events) {
+                const bool drained = release_gpu_waits(5000);
+                err += released_note(drained);
+            }
+            return false;
+        }
     } else {
         // expert parallelism: the peer's graph first - its first wait is for this card's layer 0
         if (ep_on() && !verify_eager_on()) ep_q_->ext_oneapi_graph(*ep_exec_[T]);
@@ -3883,7 +4038,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         stat("R_", R_, (size_t) g.n_embd);
         stat("mixed_", mixed_, (size_t) g.n_embd);
     }
-    if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
+    if ((ar_on() || a770_events_) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
         err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
         return false;

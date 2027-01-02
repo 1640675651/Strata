@@ -2685,10 +2685,10 @@ void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, cons
 template <typename F, int NCOLS, bool GateOutput = false>
 void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                float* __restrict__ y, int n_in, int n_out, const sycl::half* packed_scales = nullptr,
-                               const float* gate = nullptr) {
+                               const float* gate = nullptr, int first_row = 0) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row = int(item.get_group(2)) * WARPS + warp;
+    const int row = int(item.get_group(2)) * WARPS + warp - first_row;
     if (row >= n_out) return;
     constexpr int BPS = WARP / F::LPB;                  // blocks per sub-group step
     const int blocks_per_row = n_in / 32;
@@ -5069,6 +5069,45 @@ bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, flo
         case 6: run.template operator()<6>(); break;
         case 7: run.template operator()<7>(); break;
         default: run.template operator()<8>(); break;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_qwen4_group_q8(const void* xq, int ncols, void* stream,
+                           Qwen4Q8Projection a, Qwen4Q8Projection b, Qwen4Q8Projection c) {
+    // The GDN pair is QKV + gate. The attention triple is Q + K + V. Each
+    // projection starts at a work-group boundary and keeps its own row stride.
+    if (!xq || !stream || ncols < 1 || ncols > 4 || !wide_32() ||
+        std::getenv("STRATA_MMVQ_WIDE_K_RPW") || a.rows != 8192 ||
+        !((b.rows == 4096 && c.rows == 0) || (b.rows == 512 && c.rows == 512))) return false;
+    auto* q = strata::q_of(stream);
+    if (strata::intel_gpu_gen(q->get_device()) != strata::IntelGpuGen::Alchemist) return false;
+    const auto& registry = q8_packed_registry();
+    auto raw = [&](const Qwen4Q8Projection& p) {
+        return p.weights && p.out && !registry.count(p.weights) && !b60_has_mtp_q8_cache(p.weights);
+    };
+    if (!raw(a) || !raw(b) || (c.rows && !raw(c))) return false;
+    const auto* x = static_cast<const Q81Block*>(xq);
+    const unsigned groups = unsigned(a.rows + b.rows + c.rows) / WARPS;
+    const sycl::range<3> local(1, WARPS, WARP);
+    const auto launch = [&]<int Columns>() {
+        strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<
+            dpct_kernel_name<class qwen4_group_q8, dpct_kernel_scalar<Columns>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, groups) * local, local),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
+                const int row = int(item.get_group(2)) * WARPS;
+                const int start = row < a.rows ? 0 : row < a.rows + b.rows ? a.rows : a.rows + b.rows;
+                const auto p = row < a.rows ? a : row < a.rows + b.rows ? b : c;
+                native_mmvq_wide32_kernel<Wide32Q8, Columns>(
+                    static_cast<const Q80Block*>(p.weights), x, p.out, 2048, p.rows, nullptr, nullptr, start);
+            });
+    };
+    switch (ncols) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
     }
     launch_check();
     return true;

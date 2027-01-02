@@ -1310,11 +1310,8 @@ void launch_gr_up_prepared_lo(const GrMulti& m0, dpct::queue_ptr stream) {
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS, false, false, true>(m); });
 }
 // gr_more_groups launches (BIG: large GRF, as gr_large_grf)
-// A770 (2026-12-07): the multi-token GR read (gr_more_groups) as SIMD16, the Alchemist's native width (SIMD32 is two
-// SIMD16 halves there): the sliced down kernel, its reduce and (at LR 256) the up kernel, gr_up_multi16_kernel. The down
-// kernel only exchanges values inside aligned groups of 4 lanes (xor 1, 2) and the rows/lanes come from the local id, so
-// every sum is the same: the same bits (gr_bench checksums unchanged, 1-6 tokens). Qwen4 35B-A3B UD-Q4_K_XL, 64K,
-// --spec 3: 67.8/69.6 -> 62.6/65.2 ms per round, no extra memory. Opt-in (default OFF until verified); STRATA_A770_GR16=1 on.
+// Keep the two SIMD16 choices independent. STRATA_A770_GR16 selects the up projection at LR 256.
+// STRATA_A770_GR_DOWN16 selects the sliced down projection and its reduction on Alchemist.
 bool a770_gr16(sycl::queue* q) {
     (void) q;
     static const bool v = [] {
@@ -1958,6 +1955,20 @@ bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* pac
 // 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
 template<bool Down>
 void launch_gr_more(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_down = nullptr, bool q8_down = false) {
+    if constexpr (Down && N == 2048 && LR == 256 && HC == 4) {
+        static const bool down16 = [] {
+            const char* e = std::getenv("STRATA_A770_GR_DOWN16");
+            return e && std::atoi(e) != 0;
+        }();
+        // Each row reduces within four aligned lanes (xor 1, 2). Changing subgroup width
+        // leaves both this tree and the order of the subsequent slice reduction intact.
+        if (down16 && !packed_down && !q8_down &&
+            strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Alchemist) {
+            if (gr_large_grf(queue)) launch_gr_down_more_sg<true, 16>(queue, m);
+            else launch_gr_down_more_sg<false, 16>(queue, m);
+            return;
+        }
+    }
     if (Down && q8_down && packed_down) {
         if constexpr (N == 2048 && LR == 256 && HC == 4) {
             switch (m.T) {

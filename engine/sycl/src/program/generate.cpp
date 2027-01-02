@@ -24,6 +24,7 @@
 // and the logit dump.
 
 #define DPCT_PROFILING_ENABLED
+#include <stdexcept>
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
@@ -1180,6 +1181,14 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     }
 }
 
+static bool a770_events_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_A770_EVENTS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
@@ -1187,6 +1196,8 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    if (t->d.failed && a770_events_enabled())
+        throw std::runtime_error("CPU expert failed during A770 event replay");
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
@@ -2381,6 +2392,13 @@ int main(int argc, char **argv) try {
     // prompt path (each stage's prompt path has its own buffers).
     // --pcie-frac given: that one share is every stage's (the stages' own link probes are skipped), so a split over
     // a fast and a slow link cannot set the two apart from the command line (#485)
+    if (a770_events_enabled()) {
+        if (o.pipeline_windows < 0) o.pipeline_windows = 0;
+        if (o.pcie_frac != 0 || o.adapt_every != 0 || o.batch || !o.layer_split.empty() || o.pipeline_windows != 0) {
+            std::fprintf(stderr, "A770 events require one sequence, --pipeline-windows 0, --pcie-frac 0 and --adapt-every 0\n");
+            return 1;
+        }
+    }
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -12100,6 +12118,10 @@ int main(int argc, char **argv) try {
             }
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
+            if (a770_events_enabled() && req_pcie_frac != 0) {
+                std::printf("ERR A770 events require pcie_frac=0\n");
+                continue;
+            }
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (o.max_context < 8 || n < 0 || max_new < 0 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
