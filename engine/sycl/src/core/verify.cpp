@@ -116,6 +116,27 @@ bool verify_eager_on() {
     return std::getenv("STRATA_VERIFY_EAGER") != nullptr || sycl_no_graph_on();
 }
 class ExpertRouteCount;
+#if defined(STRATA_SYCL_A770_EVENTS)
+class A770CheckScores;
+// The first word of the mapped 64-byte plan status belongs to the router.
+// A workgroup per position writes the next eight words before the normal
+// end-of-window wait. No host copy or extra queue synchronization is needed.
+void check_a770_scores(sycl::queue* q, const float* scores, int rows, int cols, uint32_t* status) {
+    q->parallel_for<A770CheckScores>(sycl::nd_range<1>(rows * 256, 256),
+        [=](sycl::nd_item<1> it) {
+            const int row = int(it.get_group(0));
+            const float* values = scores + size_t(row) * cols;
+            uint32_t flags = 0;
+            for (int j = int(it.get_local_id(0)); j < cols; j += 256) {
+                const float x = values[j];
+                if ((sycl::bit_cast<uint32_t>(x) & 0x7f800000u) == 0x7f800000u) flags |= 1u;
+                if (x != values[0]) flags |= 2u;
+            }
+            flags = sycl::reduce_over_group(it.get_group(), flags, sycl::bit_or<uint32_t>());
+            if (it.get_local_id(0) == 0) status[row+1] = flags;
+        });
+}
+#endif
 void count_expert_routes(sycl::queue* q, const int32_t* ids, int entries,
                          int layer, int experts, uint32_t* counts) {
     q->parallel_for<ExpertRouteCount>(
@@ -2806,6 +2827,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 return true;
             }
         }
+#if defined(STRATA_SYCL_A770_EVENTS)
+        if (events) check_a770_scores(cs, head_logits_, T, int(n_vocab_), m_plan_err_);
+#endif
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
@@ -3620,6 +3644,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                     err = "incomplete A770 route at layer " + std::to_string(l);
                     return false;
                 }
+                if (!a770_valid_route(h_x_, size_t(T) * g.n_embd, h_ids_, h_w_, size_t(T) * ss.k, g.n_expert)) {
+                    err = "non-finite A770 input or invalid expert at position " + std::to_string(pos0) +
+                          ", layer " + std::to_string(l);
+                    return false;
+                }
             } else cs_->wait();
             const Clock::time_point b = Clock::now();
             if (*(volatile uint32_t*) h_seq_ < want) {
@@ -3696,6 +3725,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         try {
             if (events) {
                 events->begin();
+                for (int t = 0; t < T; ++t) ((volatile uint32_t*) h_plan_err_)[t+1] = 0;
                 cs_->ext_oneapi_graph(*seg_[T][0]);
                 for (int64_t l = lb_; l < le_; ++l) {
                     if (!serve(l, 0, 0)) { le = 1; break; }
@@ -4107,6 +4137,14 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (a770_events_ && T <= 8) {
+        for (int t = 0; t < T; ++t) {
+            if (((volatile uint32_t*) h_plan_err_)[t+1] != 2u || out[t] < 0 || out[t] >= n_vocab_) {
+                err = "invalid A770 output scores at position " + std::to_string(pos0 + t);
+                return false;
+            }
+        }
+    }
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default; src/core/verify.cpp's, for the gate-2 judge of the Qwen4 shapes): the window's
     // logits as the sampler saw them, written AFTER the window (synchronised above).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is the window's first position.

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -98,6 +99,17 @@ template<class F> void fails(const char* text,F f) {
 using strata::core::A770Events;
 int main() try {
     sycl::queue q;
+    {
+        float x[] = {1, -1, 0, 2}, w[] = {0.75f, 0.25f};
+        int32_t ids[] = {0, 255};
+        auto valid = [&]{ return strata::core::a770_valid_route(x, 4, ids, w, 2, 256); };
+        CHECK(valid());
+        ids[1] = 256; CHECK(!valid());
+        ids[1] = -1; CHECK(!valid());
+        ids[1] = 255;
+        x[3] = std::numeric_limits<float>::quiet_NaN(); CHECK(!valid());
+        x[3] = 1; w[1] = -std::numeric_limits<float>::infinity(); CHECK(!valid());
+    }
 #ifndef STRATA_SYCL_A770_EVENTS
     A770Events events;
     fails("STRATA_SYCL_A770_EVENTS=ON",[&]{events.init(q,2);});

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <mutex>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,25 @@
 #endif
 
 namespace strata::core {
+
+// A valid transfer checksum can still describe a non-finite activation. Check
+// the FP32 exponent bits so fast-math cannot optimize the check away.
+inline bool a770_finite(const float* values, size_t count) {
+    uint32_t invalid = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, values + i, sizeof(bits));
+        invalid |= ((bits & 0x7f800000u) == 0x7f800000u);
+    }
+    return invalid == 0;
+}
+
+inline bool a770_valid_route(const float* input, size_t width, const int32_t* ids,
+                            const float* weights, size_t picks, int64_t experts) {
+    for (size_t i = 0; i < picks; ++i)
+        if (ids[i] < 0 || ids[i] >= experts) return false;
+    return a770_finite(weights, picks) && a770_finite(input, width);
+}
 
 #if defined(STRATA_SYCL_A770_EVENTS)
 class A770Events {
