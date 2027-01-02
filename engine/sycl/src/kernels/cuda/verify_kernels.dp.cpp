@@ -2497,6 +2497,86 @@ __dpct_inline__ void gdn_step_norm_xe_kernel(
     }
 }
 
+// Qwen4 self-committing decode on Alchemist. Each work-item retains a
+// 32-row state slice across both dot products. Four slices combine in Xe
+// order, with the same 32-column RMS reduction tree.
+void gdn_a770_once(sycl::queue& q, float* state, const float* h, const float* gate,
+                   const float* beta, const float* z, const float* gamma, float eps,
+                   float* y, const int32_t* keep) {
+    constexpr int K = 16, H = 32, W = 16, threads = S * RG;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> dots(threads, cgh);
+        sycl::local_accessor<float, 1> outputs(threads, cgh);
+        sycl::local_accessor<float, 1> squares(S / 32, cgh);
+        cgh.parallel_for(sycl::nd_range<1>{H * threads, threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(W)]] {
+                if (*keep <= 0) return;
+                const auto sg = it.get_sub_group();
+                const int id = it.get_local_linear_id(), head = it.get_group_linear_id();
+                const int lane = sg.get_local_linear_id();
+                const int rg = id / S, col = id % S;
+                float* base = state + (rg * RPG * H + head) * S + col;
+                const float* qp = h + (head % K) * S + rg * RPG;
+                const float* kp = qp + K * S;
+                const float g = sycl::native::exp(gate[head]);
+                const float v = h[(2 * K + head) * S + col];
+                float st[RPG], kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) {
+                    st[r] = base[r * H * S];
+                    kv = sycl::fma(st[r], kp[r], kv);
+                }
+                dots[id] = kv;
+                it.barrier(sycl::access::fence_space::local_space);
+                const float sum = dots[col] + dots[S + col] + dots[2 * S + col] + dots[3 * S + col];
+                const float delta = (v - g * sum) * beta[head];
+                float out = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) {
+                    const float next = sycl::fma(g, st[r], kp[r] * delta);
+                    base[r * H * S] = next;
+                    out = sycl::fma(next, qp[r], out);
+                }
+                outputs[id] = out;
+                it.barrier(sycl::access::fence_space::local_space);
+
+                // One subgroup per 32-column tree. The first pair is 16
+                // columns apart. Round each square before the first add.
+                const int block = sg.get_group_linear_id();
+                const int lo = block * 32 + lane, hi = lo + W;
+                float a = 0.0f, b = 0.0f;
+                if (block < S / 32) {
+                    auto column = [&](int c) {
+                        float value = outputs[c];
+                        value += outputs[S + c];
+                        value += outputs[2 * S + c];
+                        value += outputs[3 * S + c];
+                        return value * sycl::rsqrt(float(S));
+                    };
+                    a = column(lo);
+                    b = column(hi);
+                    float ss = sycl::fma(a, a, 0.f) + sycl::fma(b, b, 0.f);
+#pragma unroll
+                    for (int off = W / 2; off; off /= 2)
+                        ss += sycl::permute_group_by_xor(sg, ss, off);
+                    if (lane == 0) squares[block] = ss;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (block < S / 32) {
+                    const float ss = squares[0] + squares[1] + squares[2] + squares[3];
+                    const float scale = sycl::rsqrt(ss / float(S) + eps);
+                    auto norm = [&](int c, float oc) {
+                        const int index = head * S + c;
+                        return oc * scale * gamma[c] * (1.0f / (1.0f + sycl::native::exp(-z[index])));
+                    };
+                    const float u = norm(lo, a), v_hi = norm(hi, b);
+                    y[head * S + lo] = u;
+                    y[head * S + hi] = v_hi;
+                }
+            });
+    });
+}
+
 bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
                                  const float* beta, const float* z, const float* gamma, float eps,
                                  float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out) {
@@ -2722,11 +2802,24 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                strata::intel_gpu_gen(d) != strata::IntelGpuGen::Battlemage;
     }();
     static thread_local bool xe_bypass = false;   // set while STRATA_GDN_XE_CHECK runs the kernels below for comparison
+    static const bool once = [] {
+        const char* v = std::getenv("STRATA_A770_GDN_ONCE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    const bool use_once = once && n_keep && n_tok == 1 && t_out_begin == 0 &&
+        h_k == 16 && h_v == 32 && conv_channels == 8192 &&
+        strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Alchemist;
     if (xe_decode && !xe_bypass && !xq && (n_keep != nullptr || n_tok == 1)) {
         sycl::queue& q = *strata::q_of(stream);
         const sycl::nd_range<2> range(sycl::range<2>((size_t) h_v, S), sycl::range<2>(1, S));
         const char* const fn = __func__;   // inside the lambda __func__ is operator()
         auto launch = [&] {
+            if (use_once) {
+                [[maybe_unused]] static const int note =
+                    std::fprintf(stderr, "strata: A770 GDN active (single read, T=1)\n");
+                gdn_a770_once(q, state, h, gate, beta, z, gamma, eps, y, n_keep);
+                return;
+            }
             if (n_keep != nullptr)
                 strata::kprof::kp(&q, __FILE__, fn, __LINE__)
                     ->template parallel_for<dpct_kernel_name<class gdn_step_norm_xe_kernel_7c1e52, dpct_kernel_scalar<true>>>(

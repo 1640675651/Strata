@@ -1772,7 +1772,22 @@ inline sycl::uint4 qwen4_hc_up_q6_words(const uint8_t* packed, size_t chunk) {
     return words;
 }
 
-template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false>
+// The loader checks every word against the BF16 pack before publishing q8_up.
+// Eight signed codes per lane, one FP16 scale per four adjacent lanes. Restore
+// the canonical BF16 values (nearest-even, including signed zero) before dot8.
+__dpct_inline__ sycl::uint4 a770_hc_expand8(const uint8_t* packed, int chunk) {
+    constexpr int Elements = D * LR;
+    const auto code = reinterpret_cast<const sycl::uint2*>(packed)[chunk];
+    const float scale = float(reinterpret_cast<const sycl::half*>(packed + Elements)[chunk / 4]);
+    const auto word = (code.as<sycl::vec<int8_t, 8>>().convert<float>() * scale).as<sycl::uint8>();
+    const auto rne = (word + 0x7fffu + ((word >> 16) & 1u)) >> 16;
+    sycl::uint4 w;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = rne[2 * j] | (rne[2 * j + 1] << 16);
+    return w;
+}
+
+template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false, bool Exact = false>
 // The Qwen4 low-rank up dot has 32 groups of eight products. Pair the
 // groups from the first step of the existing reduction in a SIMD16 kernel.
 void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
@@ -1815,7 +1830,12 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                     const int i = stream * N + d;
                     const size_t row_base = size_t(i) * (LR / 8);
                     sycl::uint4 wa, wb;
-                    if constexpr (Q6) {
+                    if constexpr (Exact) {
+                        static_assert(Packed && !Q6 && Tokens == 1);
+                        const auto* codes = static_cast<const uint8_t*>(a.weights);
+                        wa = a770_hc_expand8(codes, row_base + lane);
+                        wb = a770_hc_expand8(codes, row_base + lane + Width);
+                    } else if constexpr (Q6) {
                         const auto* codes = static_cast<const uint8_t*>(a.weights);
                         wa = qwen4_hc_up_q6_words<Q6 == 2>(codes, row_base + lane);
                         wb = qwen4_hc_up_q6_words<Q6 == 2>(codes, row_base + lane + Width);
@@ -1956,6 +1976,20 @@ bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* pac
 template<bool Down>
 void launch_gr_more(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_down = nullptr, bool q8_down = false) {
     if constexpr (Down && N == 2048 && LR == 256 && HC == 4) {
+        // Keep the sliced BF16 dot products and their order. A group now
+        // reduces a complete row locally, saving a second kernel launch.
+        static const bool reduce_row = [] {
+            const char* e = std::getenv("STRATA_A770_HC_DOWN");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (reduce_row && m.T == 1 && m.nsplit == 1 && !packed_down && !q8_down &&
+            a770_gr16(queue) && reinterpret_cast<uintptr_t>(m.xn) % alignof(sycl::float8) == 0 &&
+            strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Alchemist) {
+            qwen4_gr_down_reduced<1, false>(queue, m, nullptr);
+            [[maybe_unused]] static const int note =
+                std::fprintf(stderr, "strata: A770 HC ordered down reduction active (T=1)\n");
+            return;
+        }
         static const bool down16 = [] {
             const char* e = std::getenv("STRATA_A770_GR_DOWN16");
             return e && std::atoi(e) != 0;
@@ -5571,7 +5605,39 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     }else if (lo_once) {
         launch_gr_up_prepared_lo(m, st);
     } else if (gr_more_groups(st)) {
-        if (qwen4_read && m.nsplit == 1) {
+        // The event verifier supplies the same Q8_1 destination its separate
+        // quantizer would write. Keep mixed for the FP32 consumers as well.
+        // This up projection consumes xn from the split norm and retains the
+        // pending residual write.
+        static const bool emit = [] {
+            const char* e = std::getenv("STRATA_A770_HC_EMIT");
+            return e && e[0] == '1' && e[1] == '\0';
+        }();
+        static const bool checked = [] {
+            const char* mode = std::getenv("STRATA_A770_HC_EXACT");
+            const char* legacy = std::getenv("STRATA_HC_Q8");
+            return mode && mode[0] == '1' && !mode[1] && (!legacy || legacy[0] != '1');
+        }();
+        const bool exact = checked && a[0].q8_up &&
+            reinterpret_cast<uintptr_t>(a[0].q8_up) % alignof(sycl::uint2) == 0;
+        if (emit && N == 2048 && LR == 256 && HC == 4 && n_tok == 1 && m.nsplit == 1 &&
+            a[0].q8_mixed && !a[0].q8_cnt && !a[0].q8_down && (exact || !a[0].q8_up) &&
+            !a[0].s_down && !a[0].s_up && !packed_up && !packed_down && !q6_up && !q8_down &&
+            gr_norm_split() && gr_down_sliced() &&
+            strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Alchemist &&
+            st->get_device().get_info<sycl::info::device::max_work_group_size>() >= 512 &&
+            gr_reuse_safe(a, n_tok, xn_scratch) && gr_cached_norm_safe(a, n_tok, xn_scratch)) {
+            if (exact) {
+                qwen4_gr_up<1, true, true, 0, false, true>(st, m, a[0].q8_up);
+                [[maybe_unused]] static const int log_exact =
+                    std::fprintf(stderr, "strata: A770 HC exact BF16 up from Q8_0 active (T=1)\n");
+            } else {
+                qwen4_gr_up<1, false, true>(st, m, nullptr);
+            }
+            quantized = true;
+            [[maybe_unused]] static const int note =
+                std::fprintf(stderr, "strata: A770 HC BF16 up with Q8_1 output active (T=1)\n");
+        } else if (qwen4_read && m.nsplit == 1) {
             quantized = launch_qwen4_gr_up(st, m, packed_up, q6_up);
         } else {
             launch_gr_more<false>(st, m);

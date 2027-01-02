@@ -1511,6 +1511,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // One route and one merge per layer. Keep larger windows on the segmented path.
     const bool events = a770_events_ && step_hook_ && T <= 8 && !batch_rec_;
+    // The single-row event graph gives every nonresident route to the CPU.
+    // A route prior changes IDs after top-k, so it needs the separate plan.
+    const bool plan_hits = events && T == 1 && N == 2048 && NE == 256 && K == 8 &&
+        native_router_enabled() && g_route_prior() <= 0.f && m_plan_err_ &&
+        env_equals("STRATA_A770_ROUTE_PLAN", "1");
+    if (plan_hits) {
+        [[maybe_unused]] static const int note =
+            std::fprintf(stderr, "strata: A770 router plan active\n");
+    }
     const int G = (split_ && T >= 2 && !batch_rec_ && !events) ? 2 : 1;   // a batch window is one group
     const bool self_commit = T == 1 && !batch_rec_ && !g_qfuse() && one_token_self_commit() &&
                               !self_commit_off_;   // see Verifier::commit
@@ -1731,6 +1740,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
         }
         const bool qwen4_hc_quantize = qwen4_bmg::hc();
+        const bool a770_hc_emit = events && n == 1 && N == 2048 && HC == 4 && env_equals("STRATA_A770_HC_EMIT", "1");
         const bool fused_hc_quantize = qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device());
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::workload_trace::Scope gr_trace("decode.gr_read", cs, n, HC * N, g.hc_lr, HC, N, half);
@@ -1745,7 +1755,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (fused_hc_quantize || qcnt_ != nullptr || (b60_gr_q8_requested() && n==1)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (fused_hc_quantize || a770_hc_emit || qcnt_ != nullptr || (b60_gr_q8_requested() && n==1)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
@@ -2315,7 +2325,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
                     plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
         };
-        if (route_planned && n == 1) {
+        if (plan_hits) {
+            if (!w_router) { err = v.name("ffn_gate_inp.weight") + ": missing router"; return false; }
+            project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
+                                  logits_ + tb * NE, N, NE, cs);
+            a770_router_plan_hits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
+        } else if (route_planned && n == 1) {
             project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
                                   logits_ + tb * NE, N, NE, cs);
             native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
@@ -2431,6 +2446,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #else
             qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
+            if (events && T == 1 && qdedup && env_equals("STRATA_VERIFY_QDEDUP", "1")) {
+                [[maybe_unused]] static const int log_reuse =
+                    std::fprintf(stderr, "strata: A770 shared activation reuse active (T=1)\n");
+            }
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
@@ -2585,6 +2604,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         nat_xq_ + (size_t)tb * (N / 32) * 36,hit_scratch_,dst_buf,cs,
                         stage,(size_t)per * lay.max_blob,batch_env ? std::atoi(batch_env) : 8,
                         copy_env ? std::atoi(copy_env) : 0);
+                } else if (events && T == 1 && K == 8 && cap == 8 && gy == 0 &&
+                           env_equals("STRATA_A770_EXPERT_REUSE", "1")) {
+                    qwen4_a770_grouped_one(L, gp, gs, gn, p_dst, p_tok,
+                                           nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs);
                 } else {
                     native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                           nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
@@ -2624,9 +2647,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         } else {
             if (events) {
                 // Plan only the resident rows on the GPU while the CPU handles every miss.
-                resident_plan_ep(ids_ + tb * K, n * (int)K, (int)K, hits_.d_res + l * NE,
-                                 reinterpret_cast<const int32_t*>(skip_), 1, (int)NE, hits_.cache_base,
-                                 slot_off_d_, (long long)hits_.blob, pl, capx, cs, m_plan_err_);
+                if (!plan_hits)
+                    resident_plan_ep(ids_ + tb * K, n * (int)K, (int)K, hits_.d_res + l * NE,
+                                     reinterpret_cast<const int32_t*>(skip_), 1, (int)NE, hits_.cache_base,
+                                     slot_off_d_, (long long)hits_.blob, pl, capx, cs, m_plan_err_);
             } else if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!lean) copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);

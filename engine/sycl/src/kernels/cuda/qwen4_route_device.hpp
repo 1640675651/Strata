@@ -96,6 +96,9 @@ inline unsigned long long slot_address(const Qwen4RoutePlan& plan, int32_t slot)
 
 // Single-row Qwen4 (256 experts, top-8) fused route + resident plan builder.
 // The 8 chosen experts in one row are distinct, so the plan has 8 singleton groups.
+// With CPU misses only the resident rows go into the GPU plan. Their
+// destinations are still positions in the original top-eight list.
+template <bool CpuMisses = false>
 inline void plan_one(const float* __restrict__ logits, int32_t* __restrict__ ids,
                      float* __restrict__ weights, const Qwen4RoutePlan& plan,
                      sycl::nd_item<3> it) {
@@ -118,7 +121,7 @@ inline void plan_one(const float* __restrict__ logits, int32_t* __restrict__ ids
     if (lane < 8) {
         const int32_t eid = ids[lane];
         slot = (eid >= 0 && eid < 256) ? plan.residency[eid] : -1;
-        bad = (slot < 0) ? 1 : 0;
+        bad = CpuMisses ? (eid < 0 || eid >= 256) : (slot < 0);
     }
     if (sycl::any_of_group(sg, bad != 0)) {
         if (lane == 0) {
@@ -132,17 +135,22 @@ inline void plan_one(const float* __restrict__ logits, int32_t* __restrict__ ids
         }
         return;
     }
-    if (lane < 8) {
-        ptr[lane] = slot_address(plan, slot);
-        start[lane] = lane;
-        dst[lane] = lane;
-        tok[lane] = 0;
+    int pos = lane, count = 8;
+    if constexpr (CpuMisses) {
+        pos = sycl::exclusive_scan_over_group(sg, int(slot >= 0), sycl::plus<int>());
+        count = sycl::group_broadcast(sg, pos, 8);
+    }
+    if (slot >= 0) {
+        ptr[pos] = slot_address(plan, slot);
+        start[pos] = pos;
+        dst[pos] = lane;
+        tok[pos] = 0;
     }
     if (lane == 0) {
-        start[8] = 8;
-        start2[0] = 8;
-        pl[0] = 8;
-        pl[1] = 8;
+        start[count] = count;
+        start2[0] = count;
+        pl[0] = count;
+        pl[1] = count;
         pl[2] = 0;
     }
 }

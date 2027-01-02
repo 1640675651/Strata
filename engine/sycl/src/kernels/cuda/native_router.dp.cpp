@@ -244,6 +244,15 @@ void native_router_plan_one(const float* logits, int32_t* ids, float* weights,
         });
 }
 
+void a770_router_plan_hits(const float* logits, int32_t* ids, float* weights,
+                           const Qwen4RoutePlan& plan, void* stream) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>{{1, 1, 32}, {1, 1, 32}},
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            router_device::plan_one<true>(logits, ids, weights, plan, it);
+        });
+}
+
 // DFlash verifies up to eight rows. Each subgroup routes one row. The workgroup
 // groups their entries by first occurrence, matching resident_plan's stable layout.
 void native_router_plan_many(const float* logits, int32_t* ids, float* weights, int rows,

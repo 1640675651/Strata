@@ -9461,10 +9461,91 @@ static void qwen4_dispatch_down(const Qwen4SharedDown &shared,
   else
     launch_qwen4_moe_down<>(shared, ptr, starts, counts, dst, hq, weights, rows, out, q);
 }
+
+// T=1 resident experts. Two adjacent output rows share one lane's q8_1
+// values and scales. Preserve row_dot_lanes<...,16>'s K order and XOR tree.
+template <int T, bool Down>
+static void launch_a770_expert_pair(dpct::queue_ptr s, const unsigned long long* ptr,
+                                    const int32_t* starts, const int32_t* counts,
+                                    const int32_t* idx, const block_q8_1* x,
+                                    const NativeExpertLayout& L, float* out, float* up) {
+    using F = Fmt<T>;
+    static_assert(T == 12 || T == 13 || T == 14);
+    static_assert(F::qk == 256 && F::ipb % 16 == 0 && QR4_K == 2 && QR5_K == 2 && QR6_K == 2);
+    constexpr int inputs = Down ? 512 : 2048, outputs = Down ? 2048 : 1024;
+    const size_t offset = Down ? L.down_off : L.up_off;
+    const size_t stride = Down ? L.d_row : L.gu_row;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+        dpct_kernel_name<class a770_expert_pair, dpct_kernel_scalar<T>, dpct_kernel_scalar<Down>>>(
+        sycl::nd_range<3>({1, 8, outputs / 2 * 16}, {1, 1, 128}),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int g = it.get_group(1);
+            if (g >= *counts) return;
+            const int lane = it.get_local_id(2) % 16;
+            const int row = 2 * (it.get_global_id(2) / 16);
+            const bool high = !Down && row >= 512;
+            const int r = high ? row - 512 : row;
+            const auto* w = reinterpret_cast<const uint8_t*>(ptr[g])
+                          + ((Down || high) ? offset : 0) + r * stride;
+            const int end = starts[g + 1];
+            for (int e = starts[g]; e < end; ++e) {
+                const auto* a = x + (Down ? e : idx[e]) * (inputs / 32);
+                float sum[2] = {};
+#pragma unroll 2
+                for (int k = lane; k < inputs / 256 * F::ipb; k += 16) {
+                    const int b = k / F::ipb, q = F::step * (k % F::ipb);
+                    const auto* y = a + 8 * b;
+                    int u[4];
+                    float d[2];
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        if constexpr (T == 14) {
+                            const int off = 2 * QR6_K * (q / (QI6_K / 2))
+                                          + (q % (QI6_K / 2)) / (QI6_K / 4);
+                            const auto& z = y[off + 2 * i];
+                            u[i] = get_int_b4(z.qs, q % QI8_1);
+                            d[i] = z.ds[0];
+                        } else {
+                            const auto& z = y[2 * ((q / 2) / (QI8_1 / 2)) + i];
+                            const int j = (q / 2) % 4;
+                            u[2*i] = get_int_b4(z.qs, j);
+                            u[2*i+1] = get_int_b4(z.qs, j + 4);
+                            d[i] = z.ds[0];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const auto v = Split<T>::load(w + j * stride, b, q);
+                        if constexpr (T == 14) {
+                            sum[j] += vec_dot_q6_K_q8_1_impl_mmvq(v.vl, v.vh, u, v.sc, v.d, d);
+                        } else {
+                            const auto* sc = reinterpret_cast<const uint8_t*>(v.aux);
+                            if constexpr (T == 12)
+                                sum[j] += vec_dot_q4_K_q8_1_impl_vmmq(v.v, u, sc, sc + 2, v.dm, d);
+                            else
+                                sum[j] += vec_dot_q5_K_q8_1_impl_vmmq(v.vl, v.vh, u, sc, sc + 2, v.dm, d);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int o = 8; o; o >>= 1) {
+                    sum[0] += sycl::permute_group_by_xor(it.get_sub_group(), sum[0], o);
+                    sum[1] += sycl::permute_group_by_xor(it.get_sub_group(), sum[1], o);
+                }
+                if (lane == 0) {
+                    float* dst = (high ? up : out) + (Down ? idx[e] * 2048 : e * 512) + r;
+                    dst[0] = sum[0];
+                    dst[1] = sum[1];
+                }
+            }
+        });
+}
+
 static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups, const Qwen4SharedDown* shared, const float* routing_weights) {
+                           int64_t grid_groups, const Qwen4SharedDown* shared, const float* routing_weights,
+                           bool a770_event_token = false) {
     strata::workload_trace::Scope trace("decode.expert_grouped", stream, cap_entries, L.n_ff, L.n_embd,
                                         L.gu_row, L.d_row, L.gu_type);
     if (cap_groups <= 0 || cap_entries <= 0) return;
@@ -9492,6 +9573,12 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
     const dpct::dim3 ggu((unsigned)((2 * L.n_ff + kExpertRows - 1) / kExpertRows),
                          (unsigned)gy);
     const int em0 = exp_mode();
+    const bool pair_rows = a770_event_token && !v1 && !shared &&
+        grid_groups == 0 && cap_groups == 8 && cap_entries == 8 &&
+        L.n_embd == 2048 && L.n_ff == 512 && !L.tail_off && !L.gu_nib && !L.had_block &&
+        (L.gu_type == 12 || L.gu_type == 13) && (L.d_type == 13 || L.d_type == 14) &&
+        em0 == 0 && g_exp_phase == 0 && !g_old_kernels && !g_split_multi && g_kq_split &&
+        kq_gu_lanes() == 16 && down_lanes() == 16 && !a770q4k::enabled();
     const int kqp_gu_ln = ((L.gu_type == 12 || L.gu_type == 13) ? kq_gu_lanes() : gu_lanes());
     // SLM-fused GU regressed vs zero-SLM unfused SG16 on Arc Pro B70 (--kqbench: 114 vs 82 us on Q4_K);
     // keep unfused SG16 as the active STRATA_KQP_B70 path for {Q2_K, IQ4_XS, Q2_0}.
@@ -9596,7 +9683,12 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
        ps_enabled(s->get_device()) && grid64_enabled()) {
         launch_grid64<false,GuGrid64Kernel>(unsigned(gy),s,grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up);
     } else
-    if (kqp_unfused_sg16_gu) {
+    if (pair_rows) {
+        [[maybe_unused]] static const int note =
+            std::fprintf(stderr, "strata: A770 paired gate/up active\n");
+        if (L.gu_type == 12) launch_a770_expert_pair<12, false>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else launch_a770_expert_pair<13, false>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if (kqp_unfused_sg16_gu) {
         switch (L.gu_type) {
             case 10: launch_gu_kqp_b70_unfused_sg16<10>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
             case 11: launch_gu_kqp_b70_unfused_sg16<11>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
@@ -9732,6 +9824,14 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
     const bool kqp_down_sg16 = !v1 && !g_old_kernels && !g_split_multi && g_kq_split && down_lanes() == 8 &&
                                kqp_b70_down_type_ok(L.d_type) &&
                                kqp_b70_sub(s->get_device(), "STRATA_KQP_B70_SG16_DOWN");
+    if (pair_rows) {
+        [[maybe_unused]] static const int note =
+            std::fprintf(stderr, "strata: A770 paired down active\n");
+        if (L.d_type == 13) launch_a770_expert_pair<13, true>(s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+        else launch_a770_expert_pair<14, true>(s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+        check("native_expert_grouped/down a770_expert_pair");
+        return;
+    }
     if (kqp_down_sg16) {
         switch (L.d_type) {
             case 10: launch_down_kqp_b70_sg16<10>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -9762,6 +9862,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     native_expert_grouped_impl(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                x_q8_1, scratch, out, stream, grid_groups, nullptr, nullptr);
 }
+
+void qwen4_a770_grouped_one(const NativeExpertLayout& layout, const unsigned long long* ptr,
+                            const int32_t* starts, const int32_t* counts, const int32_t* dst,
+                            const int32_t* token, const void* xq, void* scratch, float* out, void* stream) {
+    native_expert_grouped_impl(layout, ptr, starts, counts, dst, token, 8, 8,
+                               xq, scratch, out, stream, 0, nullptr, nullptr, true);
+}
+
 void qwen4_grouped_merge_down(const NativeExpertLayout& l, const unsigned long long* ptr, const int32_t* starts,
                               const int32_t* counts, const int32_t* dst, const int32_t* token, int rows,
                               const void* xq, void* scratch, const Qwen4SharedDown& shared, const float* weights,

@@ -113,6 +113,31 @@ float f16_bits_to_f32(uint16_t h) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+// Keep the original Q8_0 blocks only if reconstructing them gives the exact
+// BF16 matrix already in the arena. This is a second representation for the
+// one-token reader. Prefill still uses the original BF16 weights.
+bool exact_hc_up(const WeightRef& w, const uint8_t* blocks) {
+    constexpr size_t elements = 256 * 8192;
+    if (!w.data || w.kind != WeightKind::Bf16InF32 || w.ne0 != 256 || w.ne1 != 8192 ||
+        w.ne2 || w.q8_scale || w.bytes < 2 * elements) return false;
+    std::vector<uint16_t> target(elements);
+    dpct::get_in_order_queue().memcpy(target.data(), w.data, elements * sizeof(uint16_t)).wait_and_throw();
+    for (size_t i = 0; i < elements; i += 32, blocks += 34) {
+        uint16_t h;
+        std::memcpy(&h, blocks, sizeof(h));
+        if ((h & 0x7c00u) == 0x7c00u) return false;
+        const float scale = f16_bits_to_f32(h);
+        for (int j = 0; j < 32; ++j) {
+            const float value = scale * float(static_cast<int8_t>(blocks[2 + j]));
+            uint32_t u;
+            std::memcpy(&u, &value, sizeof(u));
+            const auto rounded = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+            if (rounded != target[i + j]) return false;
+        }
+    }
+    return true;
+}
+
 std::vector<uint8_t> q8_0_of_half16(const uint16_t* x, uint64_t n, bool is_bf16) {
     std::vector<uint8_t> out((size_t) (n / 32 * 34));
     const uint64_t nb = n / 32;
@@ -322,6 +347,15 @@ bool NativeDense::load(const std::vector<std::string> &shards,
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0;
+        const char* exact = std::getenv("STRATA_A770_HC_EXACT");
+        const char* emit = std::getenv("STRATA_A770_HC_EMIT");
+        const char* events = std::getenv("STRATA_A770_EVENTS");
+        const char* qfuse = std::getenv("STRATA_QFUSE");
+        const bool verify_up = (!qfuse || !std::atoi(qfuse)) && exact && exact[0] == '1' && !exact[1] && !hc_q8_requested() &&
+            emit && emit[0] == '1' && !emit[1] && events && events[0] == '1' && !events[1] &&
+            kCompiledGeometry.hc_dim() == 8192 && kCompiledGeometry.hc_lr == 256 &&
+            strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Alchemist;
+        int exact_count = 0;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
@@ -501,19 +535,25 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
             }
+            // The exact reader uses only original Q8_0 up matrices that match
+            // the BF16 arena. A missing or different matrix stays on BF16.
             // STRATA_HC_Q8=1: the hyper-connection down / up projections (the layers' and the final mixer's) as Q8_0 for
             // fused_gr_read_multi's Q8_0 read: the GGUF's own Q8_0 blocks (type 8, the Unsloth files), or Q8_0 of the
             // GGUF's BF16 values (type 30, the ISTA files; ggml's reference rounding, on the host).  Uploaded in the
             // read's split layout (fused_gr_q8_0_split_host).  The inject rows are not copied: the read takes the
             // pack's BF16 ones, so STRATA_HC_Q8_INJECT has no effect here.  The BF16 copies stay in the arena (the
             // prompt path's GEMMs read them): the Q8_0 copies are extra VRAM on this port, not a replacement.
-            if (hc_q8_requested())
+            if (hc_q8_requested() || verify_up)
                 for (const auto& tensor : gguf.tensors()) {
+                    if (verify_up && (tensor.type != 8 || !tensor.name.starts_with("blk.") ||
+                                      !tensor.name.ends_with("_up.weight"))) continue;
                     if ((tensor.type != 8 && tensor.type != 30) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2 ||
                         tensor.name.ends_with("_inject.weight") || outside(tensor.name) || !in_range(tensor.name)) continue;
                     auto found = table.table_.find(tensor.name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
+                    if (verify_up && (tensor.shape[0] != 256 || tensor.shape[1] != 8192 ||
+                                      ref.ne0 != 256 || ref.ne1 != 8192)) continue;
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
@@ -526,6 +566,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1, bytes = n / 32 * 34;
                     std::vector<uint8_t> q8;
                     const uint8_t* blocks = (const uint8_t*) gguf.tensor_data(tensor);
+                    if (verify_up && !exact_hc_up(ref, blocks)) continue;
                     if (tensor.type == 30) {
                         const uint16_t* src = (const uint16_t*) blocks;
                         std::vector<float> f((size_t) n);
@@ -535,15 +576,16 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                     }
                     std::vector<uint8_t> split((size_t) bytes);
                     strata::kernels::fused_gr_q8_0_split_host(blocks, split.data(), ref.ne1, ref.ne0);
-                    void* p = nullptr;
-                    if (DPCT_CHECK_ERROR(
-                            p = (void *)strata::malloc_device_guarded(
-                                bytes, dpct::get_in_order_queue())) != 0 ||
-                        DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(p, split.data(), bytes).wait()) != 0) {
-                        err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
+                    DevicePtr data(strata::malloc_device_guarded(bytes, dpct::get_in_order_queue()));
+                    if (!data) {
+                        if (verify_up) continue;
+                        err = "native dense: residual upload allocation failed for " + tensor.name;
+                        return false;
                     }
-                    ref.hc_q8 = p;
-                    weights_.push_back(p);
+                    dpct::get_in_order_queue().memcpy(data.get(), split.data(), bytes).wait_and_throw();
+                    weights_.push_back(data.get());
+                    ref.hc_q8 = data.release();
+                    if (verify_up) ++exact_count;
                     hc_q8_bytes += bytes;
                 }
         }
@@ -599,6 +641,9 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                          packed_count, packed_bytes / 1048576.0);
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
+        if (verify_up)
+            std::fprintf(stderr, "strata: A770 exact HC storage: %d up matrices, %.2f MiB extra\n",
+                         exact_count, double(hc_q8_bytes) / 1048576.0);
         if (hc_q8_requested())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);

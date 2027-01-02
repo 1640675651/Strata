@@ -14,6 +14,10 @@ struct Qwen4SharedDown {
     const unsigned long long *slot_offsets = nullptr;
     int64_t blob_stride = 0;
 };
+// Resident slots of one verified A770 event token, eight routes.
+void qwen4_a770_grouped_one(const NativeExpertLayout& layout, const unsigned long long* ptr,
+                            const int32_t* starts, const int32_t* counts, const int32_t* dst,
+                            const int32_t* token, const void* xq, void* scratch, float* out, void* stream);
 bool qwen4_merge_down_supported(const NativeExpertLayout&, void* stream);
 bool qwen4_shared_prepare(const float* x, const void* xq, const uint16_t* scalar_weight,
                          const void* gate_weight, const void* up_weight, const void* down_weight,
