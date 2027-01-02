@@ -10,13 +10,15 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (801)
+## Switches you can turn on (804)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
+| `STRATA_A770_EVENTS` | on / off | Intel Arc | [INTEL_ARC_WINDOWS_DECODE.md](INTEL_ARC_WINDOWS_DECODE.md), [OUR_CHANGES.md](OUR_CHANGES.md) |
 | `STRATA_A770_GR16` | number | Intel Arc | - |
+| `STRATA_A770_MIRROR_PIPELINE` | on / off | Intel Arc | [INTEL_ARC_WINDOWS_DECODE.md](INTEL_ARC_WINDOWS_DECODE.md), [OUR_CHANGES.md](OUR_CHANGES.md) |
 | `STRATA_A770_Q4K` | on / off | Intel Arc | - |
 | `STRATA_AD102_B6_EXTRA` | on / off | NVIDIA and AMD | - |
 | `STRATA_AD102_GDN_COMMIT` | on / off | NVIDIA and AMD | - |
@@ -770,6 +772,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SPLIT_UNIFORM` | on / off | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_SPLIT_WAIT_MS` | number | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_SSD_GBPS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_STAGER_PRIVATE_READS` | on / off | Intel Arc | [INTEL_ARC_WINDOWS_DECODE.md](INTEL_ARC_WINDOWS_DECODE.md), [OUR_CHANGES.md](OUR_CHANGES.md) |
 | `STRATA_STAGER_SLEEP` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md) |
 | `STRATA_STAGER_SSD` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_STAGE_PIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |

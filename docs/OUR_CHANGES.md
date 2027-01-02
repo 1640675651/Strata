@@ -68,6 +68,21 @@ These checks cannot rule out the intermittent matrix error described above.
 
 The faster writing kernel [below](#intel-laptop-graphics) is on by default here too.
 
+### A770 decode on the separate branch `sage/a770-orca`
+
+All six new options are off by default. See [build instructions, limitations and results](INTEL_ARC_WINDOWS_DECODE.md).
+The first build had one failed request with drafting. The final event path checks routed inputs and score rows and
+handles failures to drain the GPU queue (`2ca1f52ea`, `fcda24001`, `9f45024f9`, `cc62e354b`, `31f3d5b91`).
+
+| Change | Measurement | Enable with | Commit |
+| --- | --- | --- | --- |
+| Verify all 40 layers in one graph with CPU assistance and Level Zero events | 81 graph segments → 1, writing 26.13 → 32.60 tokens/s | `STRATA_A770_EVENTS=1` with the build and launch settings above | `1fdd8ff1d` |
+| Reopen the model file once for each reader | Pinned mirror fill 4.25 → 2.00 s with independent reads | `STRATA_STAGER_PRIVATE_READS=1` | `1fdd8ff1d` |
+| Fill pinned RAM while allocating the next block | Pinned mirror fill 2.00 → 1.35 s with independent reads already on | `STRATA_A770_MIRROR_PIPELINE=1` | `1fdd8ff1d` |
+| Use 16 lanes for the residual down projection | one-token prompts, writing 35.4 → 36.1 in a short trial | `STRATA_A770_GR_DOWN16=1` | `1fdd8ff1d` |
+| Group independent Q8 projections in each layer | one-token prompts, writing 35.44 → 30.65 in a short trial | `STRATA_A770_PARALLEL_PROJECTIONS=1` | `1fdd8ff1d` |
+| Prepare the next product's input while normalizing the recurrent output | With drafting, writing 43.82 → 44.36 tokens/s, two of four prompts slower | `STRATA_A770_GDN_Q8=1` | `1fdd8ff1d` |
+
 ### Tested, not committed
 
 These changes exist as patches to a test build that uses Intel's oneDNN library for the prompt's matrices. These are separate comparisons. The last two

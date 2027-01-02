@@ -25,6 +25,85 @@
  ],
  "settings": [
   {
+   "name": "STRATA_A770_EVENTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 288,
+     "backend": "sycl",
+     "fn": "env_equals"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 1186,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:40",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:43",
+    "docs/OUR_CHANGES.md:79"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "sycl/verify",
+   "note": "Windows A770 only. Replay up to eight positions with CPU experts and Level Zero events. See docs/INTEL_ARC_WINDOWS_DECODE.md for the build, adapter and fixed placement requirements.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GDN_Q8",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1597,
+     "backend": "sycl",
+     "fn": "env_equals"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:99",
+    "docs/OUR_CHANGES.md:84"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Quantize recurrent output during normalization in eligible Qwen4 verification windows of two to four tokens on Alchemist.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_A770_GR16",
    "backends": [
     "sycl"
@@ -54,6 +133,115 @@
    "status": "opt-in",
    "owner": "",
    "note": "Added via consolidated community Qwen4 PR stack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_GR_DOWN16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 1960,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:97",
+    "docs/OUR_CHANGES.md:82"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Use 16 lanes for the sliced Qwen4 BF16 residual down projection on Alchemist. Independent of STRATA_A770_GR16.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_MIRROR_PIPELINE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/gguf_expert_source.cpp",
+     "line": 239,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:67",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:95",
+    "docs/OUR_CHANGES.md:81"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "sycl/experts",
+   "note": "Windows A770 only. Begin filling each completed host slab while allocating the next.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_PARALLEL_PROJECTIONS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1591,
+     "backend": "sycl",
+     "fn": "env_equals"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:98",
+    "docs/OUR_CHANGES.md:83"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Group the independent raw Q8 projections of a Qwen4 layer into one grid on Alchemist for up to four tokens.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -95694,6 +95882,49 @@
    "status": "default",
    "owner": "prefill",
    "note": "[reviewed] Stager batch-size tuning knob. [src/prefill/prefill.cpp:706]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_STAGER_PRIVATE_READS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/gguf_expert_source.cpp",
+     "line": 240,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 1893,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:68",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:94",
+    "docs/OUR_CHANGES.md:80"
+   ],
+   "first_commit": "1fdd8ff1d",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "1fdd8ff1d",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "sycl/experts",
+   "note": "Windows A770 only. Reopen the GGUF for each mirror and prompt worker to let the workers read in parallel.",
    "retire_after": "",
    "retired_in": ""
   },
