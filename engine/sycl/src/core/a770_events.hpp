@@ -32,10 +32,19 @@ inline bool a770_finite(const float* values, size_t count) {
 }
 
 inline bool a770_valid_route(const float* input, size_t width, const int32_t* ids,
-                            const float* weights, size_t picks, int64_t experts) {
-    for (size_t i = 0; i < picks; ++i)
-        if (ids[i] < 0 || ids[i] >= experts) return false;
-    return a770_finite(weights, picks) && a770_finite(input, width);
+                            const float* weights, size_t tokens, size_t k, int64_t experts) {
+    if (!a770_finite(weights, tokens * k) || !a770_finite(input, width)) return false;
+    for (size_t t = 0; t < tokens; ++t) {
+        // Qwen4 selects a softmax over k experts. Underflow can round an
+        // individual weight to zero, but a whole row cannot be zero.
+        bool positive = false;
+        for (size_t i = t * k; i < (t + 1) * k; ++i) {
+            if (ids[i] < 0 || ids[i] >= experts || weights[i] < 0) return false;
+            positive |= weights[i] > 0;
+        }
+        if (!positive) return false;
+    }
+    return true;
 }
 
 #if defined(STRATA_SYCL_A770_EVENTS)

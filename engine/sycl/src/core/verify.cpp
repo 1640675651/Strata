@@ -2384,7 +2384,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            // The event path validates the routing weights on the host. The
+            // residency-aware variant only publishes the activations and IDs.
+            if (events || remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else if (!lean) {   // (lean: nobody reads the doorbell)
@@ -3644,8 +3646,8 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                     err = "incomplete A770 route at layer " + std::to_string(l);
                     return false;
                 }
-                if (!a770_valid_route(h_x_, size_t(T) * g.n_embd, h_ids_, h_w_, size_t(T) * ss.k, g.n_expert)) {
-                    err = "non-finite A770 input or invalid expert at position " + std::to_string(pos0) +
+                if (!a770_valid_route(h_x_, size_t(T) * g.n_embd, h_ids_, h_w_, size_t(T), ss.k, g.n_expert)) {
+                    err = "invalid A770 input, routing weight or expert at position " + std::to_string(pos0) +
                           ", layer " + std::to_string(l);
                     return false;
                 }

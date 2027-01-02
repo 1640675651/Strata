@@ -100,10 +100,13 @@ using strata::core::A770Events;
 int main() try {
     sycl::queue q;
     {
-        float x[] = {1, -1, 0, 2}, w[] = {0.75f, 0.25f};
-        int32_t ids[] = {0, 255};
-        auto valid = [&]{ return strata::core::a770_valid_route(x, 4, ids, w, 2, 256); };
+        float x[] = {1, -1, 0, 2}, w[] = {0.75f, 0.25f, 1, 0};
+        int32_t ids[] = {0, 255, 1, 2};
+        auto valid = [&]{ return strata::core::a770_valid_route(x, 4, ids, w, 2, 2, 256); };
         CHECK(valid());
+        w[2] = 0; CHECK(!valid());
+        w[2] = 1; w[3] = -0.125f; CHECK(!valid());
+        w[3] = 0;
         ids[1] = 256; CHECK(!valid());
         ids[1] = -1; CHECK(!valid());
         ids[1] = 255;
