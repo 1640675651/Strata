@@ -1378,12 +1378,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
             ok2 = DPCT_CHECK_ERROR(
                       slot_off_d_ = sycl::malloc_device<unsigned long long>(
                           (size_t)hits.n_slots, dpct::get_in_order_queue())) ==
-                      0 &&
+                      0 && slot_off_d_ != nullptr &&
                   DPCT_CHECK_ERROR(dpct::get_in_order_queue()
                                        .memcpy(slot_off_d_, hits.slot_off,
                                                (size_t)hits.n_slots *
                                                    sizeof(unsigned long long))
-                                       .wait()) == 0;
+                                       .wait_and_throw()) == 0;
         }
         /*
         DPCT1026: The call to cudaGetLastError was removed because this
