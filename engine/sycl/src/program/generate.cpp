@@ -13260,6 +13260,8 @@ int main(int argc, char **argv) try {
                         }
                         return 1;
                     }
+                    // A concurrent STOP must not send an undrained event graph back through refill or teardown.
+                    if (a770_events_enabled() && strata::device_is_lost()) device_lost_exit(1);
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
                 }
