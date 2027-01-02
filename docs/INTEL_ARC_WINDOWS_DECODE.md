@@ -185,3 +185,85 @@ Each setting ran twice in opposite orders at 5,729 GPU slots. The timer covers a
 | On | Off | 2.0, 2.0 | 2.00 |
 | Off | On | 3.5, 3.4 | 3.45 |
 | On | On | 1.4, 1.3 | 1.35 |
+
+## Reducing work per generated token on the A770
+
+[Aila's Qwen4 work](https://github.com/Blackwood416/Aila/tree/26e8ed65ffc2cf50bd78a5d3e02ab70faf08c62f) suggested reducing repeated reads of activations and recurrent state, and folding more work into each dispatch. We implemented these ideas using Strata's existing weight formats, arithmetic and CPU expert path. The switches below are research options and default off.
+
+Start in a fresh shell with the Qwen4 event configuration and `$options` above, without a draft head. Keep `--spec 2` and leave drafting off. Verify that the log shows one graph segment for the one-token window. These tests used `STRATA_A770_GR16=1` and `SYCL_CACHE_PERSISTENT=0` for both sides. First run the control. After the server exits, add the other settings and repeat the same requests.
+
+```powershell
+$env:SYCL_CACHE_PERSISTENT = "0"
+$env:STRATA_A770_GR16 = "1"
+.\build-arc\strata.exe @options --expert-cache 5200 --spec 2
+
+$env:STRATA_A770_EXPERT_REUSE = "1"
+$env:STRATA_A770_HC_DOWN = "1"
+$env:STRATA_A770_GDN_ONCE = "1"
+$env:STRATA_A770_ROUTE_PLAN = "1"
+$env:STRATA_A770_HC_EMIT = "1"
+$env:STRATA_VERIFY_QDEDUP = "1"
+.\build-arc\strata.exe @options --expert-cache 5200 --spec 2
+```
+
+| Setting | What changes during a one-token step |
+|---|---|
+| `STRATA_A770_EXPERT_REUSE` | Each pair of output rows of a GPU expert reuses its input fragment, for gate, up and down projections. |
+| `STRATA_A770_HC_DOWN` | One work-group finishes each row of the BF16 residual down projection. This keeps the partial sums in the group and removes a launch. It needs the 16-lane setting above. |
+| `STRATA_A770_GDN_ONCE` | The Xe recurrent update holds its FP32 state in registers through the read and update, keeping the original order of operations. |
+| `STRATA_A770_ROUTE_PLAN` | The router lists resident experts as it selects the top eight. It retains their order and the CPU still handles misses. A route prior requires separate planning. |
+| `STRATA_A770_HC_EMIT` | Emit the same Q8_1 representation used by the next projection while mixing the residual streams. Keep the FP32 output. |
+| `STRATA_VERIFY_QDEDUP` | Reuse that expert input representation for both shared and routed experts when they use the same stream. This option predates these kernels. |
+
+To test a different weight layout as well, add `STRATA_A770_HC_EXACT=1` with the settings above. Leave `STRATA_HC_Q8` and `STRATA_QFUSE` unset. This reader uses the model's original Q8_0 codes for eligible 256 by 8,192 residual up projections. The loader reconstructs each BF16 word and compares it to the packed model. A missing or mismatched matrix stays on BF16. On the GPU, the reader reconstructs the BF16 values before the dot product. With all 80 matrices, checking them reads back 320 MiB at startup. Prefill retains those weights. The 80 extra matrices contain 170 MiB of data, and the measured drop in free VRAM was 240 MiB (978 to 738 MiB). A runtime error during allocation or upload can fail the load. Check the number of matrices in the startup log and the active kernel messages at first use.
+
+To return to the control, remove these six overrides and `STRATA_A770_HC_EXACT`, then restart. Run one process at a time. Check the actual cache count because moving an expert between processors can change the output scores.
+
+### Matched one-token measurements
+
+I compared the earlier executable (`4b32206a5`) with the opt-in kernels (`c1f859dc5`) on the Windows machine and model described above. The tests used the same 5,729 GPU slots and 4,511 CPU experts. Each process served four separate greedy requests with no prompt reuse and no draft model. I excluded the first request in each process from timing, then divided total tokens by total elapsed time in the corresponding phase. Startup and score dumping are outside these timings. The engram file was warm in memory. Cold reads from a hard drive can take considerably longer.
+
+| Prompt and answer lengths | Build | Prompt tokens/s | Decode tokens/s | Decode ms/token | GPU hit rate |
+|---|---|---:|---:|---:|---:|
+| 36 and 128 | Earlier | 67.0 | 39.93 | 25.05 | 78.1% |
+| 36 and 128 | New options off | 65.9 | 39.99 | 25.01 | 78.1% |
+| 36 and 128 | New options on | 66.9 | 51.95 | 19.25 | 78.1% |
+| 2,048 and 32 | Earlier | 178.0 | 37.66 | 26.55 | 67.5% |
+| 2,048 and 32 | New options on | 179.4 | 47.37 | 21.11 | 67.5% |
+
+The short input used [Aila's code question](https://github.com/Blackwood416/Aila/blob/26e8ed65ffc2cf50bd78a5d3e02ab70faf08c62f/perf/qwen4exp/prompts/code.json) with the non-thinking template. I encoded `code.json[0].content` as the user message with special-token parsing enabled. The exact text was `<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n` with each `\n` interpreted as a newline. Send `GEN 128 ckpt=0 temperature=0` followed by a space and the 36 comma-separated IDs. The process order was earlier, on, off, off, on, earlier. The short prompt uses the verification path. The longer inputs were four different 2,048-token code and documentation passages with 32 generated tokens each. Their process order was earlier, on, on, earlier. The slower prefill path with the grouped XMX kernel disabled applies throughout.
+
+With scores captured separately in the main comparison, the enabled and earlier builds matched on all 454 vectors of 248,320 FP32 values. These include two passes through 35 short prompt positions plus 128 predictions, and 32 predictions for each long input. Every timed answer in the table matched its reference token for token. This tests a single model, driver and cache placement. It does not establish parity with drafting, on other models or for untested inputs.
+
+**Keep the new switches experimental.** In a separate attention test, the last control used the same six options and ordinary attention. Its fourth answer first differed at token 5. That process saved token IDs only, so it cannot locate the first changed score. Disabling grouped XMX does not disable all [dense XMX products](A770_DPAS_CORRUPTION.md). I repeated all four passages twice on each of three configurations (earlier binary, new options off, new options on). All 768 follow-up prediction vectors agreed with the original reference.
+
+I also ran the affected passage alone 16 more times with the six switches enabled, eight times with token logging only and eight with full scores. All 16 answers and all 256 available prediction vectors matched the reference. The token chosen in the changed answer ranked second at that position in the reference, only 0.01911 below the winner. This was the smallest gap between first and second among all 128 reference predictions for the four passages. The next smallest gap was 0.05435. The size and cause of the actual change remain unknown.
+
+Counting the initial trials, controls, warmups and repeats with the same six switches, 43 of 44 long answers matched. On the affected passage the counts were 22 of 23 with the six switches, 18 of 18 with them off, and 20 of 20 additional runs on the earlier executable. Each set of eight passage-only repeats shared a process. These counts are too small to tell whether the builds differ in reliability.
+
+### Check the scores separately
+
+For one control process and one test process, set `STRATA_LOGITS_DUMP` to a different unused, writable file path before each launch. Keep the input IDs, cache placement and request order identical. The verifier overwrites the destination at first use. Remove the variable with `Remove-Item Env:STRATA_LOGITS_DUMP` before measuring speed.
+
+Use `python terminal/tools/logits_dump.py control.bin --rows` on each file to check the positions, row counts and non-finite values. For one short request as above, expect 163 rows of 248,320 FP32 scores. A long 2,048-token request with 32 output tokens yields 32 rows starting at position 2,047. The reader reports the five largest scores. To check every bit, compare all the raw rows, or use `Get-FileHash -Algorithm SHA256 -LiteralPath control.bin,test.bin` for runs with identical record headers. Also compare the generated token IDs with dumping disabled. Capturing the scores adds a synchronized transfer at every verifier step and can affect the timing of intermittent faults.
+
+### Which changes helped
+
+In separate short tests on a development build, pairing expert rows gave the largest individual gain, from 39.52 to 43.69 tokens/s. Finishing residual rows within one group reached 42.16, reusing the recurrent state reached 41.38 and building the GPU list during routing reached 40.74. These are one-change comparisons against the same control, each with three measured requests. They do not predict the combined gain by addition.
+
+With those four changes enabled, two process orders gave 50.80 tokens/s overall. Packing the activation during residual mixing raised this to 51.51. Sharing the activation alone gave 50.86 and using both gave 51.77. The small additional gain from sharing is within the variation between sessions. I would leave sharing off for drafting, which was untested here.
+
+I tested the extra reader separately on the final build with the six options on. It increased generation from 52.14 to 52.83 tokens/s on the short question in off/on/on/off order. The two runs per setting each contributed three measured answers. All 80 matrices passed the startup check, and all 454 score vectors matched the earlier binary. In an isolated allocation test, Windows reported a 240 MiB increase in local video memory for 80 separate 2.125 MiB allocations, but only 170 MiB for one contiguous buffer. The current reader uses separate allocations. Given the memory cost, I would keep this reader optional.
+
+The existing prefill option `STRATA_GDN_CONVL2=1` changed the first prediction scores on every long prompt. Two of the four answers diverged, at the second and fifth generated tokens respectively. A repeat with that option stopped on an invalid input or route at the first prediction, layer 36. I excluded this option.
+
+### Test the routing change without a model
+
+In the same oneAPI developer shell, select the A770 and run this from the repository root. The test covers all 256 combinations of hits for the eight experts, ranked and tied logits, two slot layouts, and groups of 32 and 256 threads. It checks the original GPU-only path rejects a miss and the CPU-assisted path lists just the hits. Both must retain the same eight expert IDs and bit-identical weights.
+
+```powershell
+icx -fsycl /std:c++20 /EHsc /O2 -Iengine\sycl\include -Iengine\sycl\src\kernels\cuda engine\sycl\tools\a770_route_test.cpp -o build-arc\a770_route_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Router test build failed" }
+.\build-arc\a770_route_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Router test failed" }
+```

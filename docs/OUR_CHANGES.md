@@ -83,6 +83,23 @@ handles failures to drain the GPU queue (`2ca1f52ea`, `fcda24001`, `9f45024f9`, 
 | Group independent Q8 projections in each layer | one-token prompts, writing 35.44 → 30.65 in a short trial | `STRATA_A770_PARALLEL_PROJECTIONS=1` | `1fdd8ff1d` |
 | Prepare the next product's input while normalizing the recurrent output | With drafting, writing 43.82 → 44.36 tokens/s, two of four prompts slower | `STRATA_A770_GDN_Q8=1` | `1fdd8ff1d` |
 
+### A770 decode on the separate branch `sage/a770-aila`
+
+These options build on the event path above. All default off. The first six together raised writing speed from 39.93 to 51.95 tokens/s
+on a 36-token question and from 37.66 to 47.37 after 2,048 tokens. The main comparison matched all 454 prediction vectors. A separate repeat changed one long answer, so keep these options experimental.
+See the [settings and comparison](INTEL_ARC_WINDOWS_DECODE.md#reducing-work-per-generated-token-on-the-a770).
+The first six rows give separate short trials on a development build. The last row adds the optional reader to the complete set on the final build.
+
+| Change | Writing, tokens/s | Enable with | Commit |
+| --- | --- | --- | --- |
+| Reuse one input for two rows of each resident expert | 39.52 → 43.69 | `STRATA_A770_EXPERT_REUSE=1` | `c1f859dc5` |
+| Finish a residual down row within one GPU work-group | 39.52 → 42.16 | `STRATA_A770_HC_DOWN=1` with `STRATA_A770_GR16=1` | `c1f859dc5` |
+| Keep the recurrent state through both products | 39.52 → 41.38 | `STRATA_A770_GDN_ONCE=1` | `c1f859dc5` |
+| List the resident experts while routing | 39.52 → 40.74 | `STRATA_A770_ROUTE_PLAN=1` | `c1f859dc5` |
+| Pack the next input during residual mixing | 39.52 → 40.12 | `STRATA_A770_HC_EMIT=1` | `c1f859dc5` |
+| Reuse the packed input for the shared expert | 39.52 → 40.16 | `STRATA_VERIFY_QDEDUP=1` | Existing switch, dispatch logging in `c1f859dc5` |
+| Reconstruct residual up weights exactly from original Q8_0 blocks | 52.14 → 52.83, uses 240 MiB more VRAM | `STRATA_A770_HC_EXACT=1` with the six options above | `c1f859dc5` |
+
 ### Tested, not committed
 
 These changes exist as patches to a test build that uses Intel's oneDNN library for the prompt's matrices. These are separate comparisons. The last two

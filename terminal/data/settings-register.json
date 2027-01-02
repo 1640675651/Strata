@@ -68,6 +68,80 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_A770_EXPERT_REUSE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2608,
+     "backend": "sycl",
+     "fn": "env_equals"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:200",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:211",
+    "docs/OUR_CHANGES.md:95"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Reuse the same Q8_1 activation fragment for two output rows of a resident expert on the A770 one-token event path.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
+  },
+  {
+   "name": "STRATA_A770_GDN_ONCE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
+     "line": 2806,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:202",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:213",
+    "docs/OUR_CHANGES.md:97"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Read each FP32 state element once during a single-token Qwen4 Xe recurrent update on Alchemist. Keep its value through both dot products.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
+  },
+  {
    "name": "STRATA_A770_GDN_Q8",
    "backends": [
     "sycl"
@@ -171,6 +245,135 @@
    "note": "Use 16 lanes for the sliced Qwen4 BF16 residual down projection on Alchemist. Independent of STRATA_A770_GR16.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_HC_DOWN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 1982,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:201",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:212",
+    "docs/OUR_CHANGES.md:96"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Reduce each BF16 residual down row in one work-group on Alchemist with STRATA_A770_GR16=1 and one token.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
+  },
+  {
+   "name": "STRATA_A770_HC_EMIT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/native_dense.cpp",
+     "line": 351,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1743,
+     "backend": "sycl",
+     "fn": "env_equals"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 5613,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:204",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:215",
+    "docs/OUR_CHANGES.md:99"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Write the existing Q8_1 image while mixing BF16 residual streams for the next projection.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
+  },
+  {
+   "name": "STRATA_A770_HC_EXACT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/native_dense.cpp",
+     "line": 350,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 5617,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:218",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:220",
+    "docs/OUR_CHANGES.md:101"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Reconstruct the checked BF16 up projection from the original Q8_0 blocks. Requires the A770 one-token event reader and STRATA_A770_HC_EMIT=1. Keeps BF16 weights for prefill.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
   },
   {
    "name": "STRATA_A770_MIRROR_PIPELINE",
@@ -310,6 +513,43 @@
    "note": "Added via consolidated community Qwen4 PR stack.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_A770_ROUTE_PLAN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1518,
+     "backend": "sycl",
+     "fn": "env_equals"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:203",
+    "docs/INTEL_ARC_WINDOWS_DECODE.md:214",
+    "docs/OUR_CHANGES.md:98"
+   ],
+   "status": "research",
+   "owner": "sycl/verify",
+   "note": "Select eight experts and list resident rows in one kernel for the A770 one-token event graph. The CPU still handles all misses.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c1f859dc5",
+   "first_date": "2027-01-02",
+   "last_commit": "c1f859dc5",
+   "last_date": "2027-01-02",
+   "since": null
   },
   {
    "name": "STRATA_ACT_DUMP",
