@@ -3716,6 +3716,9 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (le != 0) {
             if (events) {
                 const bool drained = release_gpu_waits(5000);
+                // A failed host signal can leave a native barrier waiting forever.
+                // Use the engine's poisoned-context exit instead of waiting again in teardown.
+                if (!drained) strata::mark_device_lost();
                 err += released_note(drained);
             }
             return false;
